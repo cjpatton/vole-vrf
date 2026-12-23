@@ -35,11 +35,11 @@ fn bench_vrf(c: &mut Criterion) {
         let inputs: Vec<Vec<u8>> = (0..n).map(|i| format!("key transparency label {i}").into_bytes()).collect();
         let input_refs: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
         g.bench_with_input(BenchmarkId::new("evaluate_batch", n), &n, |b, _| {
-            b.iter(|| black_box(vrf::evaluate_batch(&sk, &input_refs, &mut rng)))
+            b.iter(|| black_box(sk.evaluate_batch(&input_refs, &mut rng)))
         });
-        let (outputs, proof) = vrf::evaluate_batch(&sk, &input_refs, &mut rng);
+        let (outputs, proof) = sk.evaluate_batch(&input_refs, &mut rng);
         g.bench_with_input(BenchmarkId::new("verify_batch", n), &n, |b, _| {
-            b.iter(|| black_box(vrf::verify_batch(&pk, &input_refs, &outputs, &proof).unwrap()))
+            b.iter(|| black_box(pk.verify_batch(&input_refs, &outputs, &proof).unwrap()))
         });
     }
     g.finish();

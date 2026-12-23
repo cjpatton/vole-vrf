@@ -53,17 +53,17 @@ fn evaluate_and_verify() {
     let sk = SecretKey::new(&filled(0x42));
     let pk = sk.public_key();
     let input = b"a key transparency label";
-    let (out, proof) = evaluate_with_seed(&sk, input, &[7; PROVE_SEED_BYTES]);
+    let (out, proof) = sk.evaluate_with_seed(input, &[7; PROVE_SEED_BYTES]);
     assert_eq!(proof.len(), PROOF_BYTES);
-    assert_eq!(verify(&pk, input, &out, &proof), Ok(()));
+    assert_eq!(pk.verify(input, &out, &proof), Ok(()));
 
     // Wrong input, output, or key.
-    assert_eq!(verify(&pk, b"another label", &out, &proof), Err(Error::InvalidProof));
+    assert_eq!(pk.verify(b"another label", &out, &proof), Err(Error::InvalidProof));
     let mut bad_out = out;
     bad_out[0] ^= 1;
-    assert_eq!(verify(&pk, input, &bad_out, &proof), Err(Error::InvalidProof));
+    assert_eq!(pk.verify(input, &bad_out, &proof), Err(Error::InvalidProof));
     let other = SecretKey::new(&filled(0x43)).public_key();
-    assert_eq!(verify(&other, input, &out, &proof), Err(Error::InvalidProof));
+    assert_eq!(other.verify(input, &out, &proof), Err(Error::InvalidProof));
 }
 
 #[test]
@@ -71,20 +71,20 @@ fn output_is_deterministic_and_proof_is_randomized() {
     let sk = SecretKey::new(&filled(0x11));
     let pk = sk.public_key();
     let input = b"input";
-    let (out1, proof1) = evaluate_with_seed(&sk, input, &[1; 16]);
-    let (out2, proof2) = evaluate_with_seed(&sk, input, &[2; 16]);
+    let (out1, proof1) = sk.evaluate_with_seed(input, &[1; 16]);
+    let (out2, proof2) = sk.evaluate_with_seed(input, &[2; 16]);
     assert_eq!(out1, out2);
     assert_ne!(proof1, proof2);
-    assert_eq!(verify(&pk, input, &out1, &proof1), Ok(()));
-    assert_eq!(verify(&pk, input, &out2, &proof2), Ok(()));
+    assert_eq!(pk.verify(input, &out1, &proof1), Ok(()));
+    assert_eq!(pk.verify(input, &out2, &proof2), Ok(()));
     assert_eq!(out1, encrypt_block(sk.to_bytes(), &eval_block(input)));
 }
 
 #[test]
 fn different_inputs_have_different_outputs() {
     let sk = SecretKey::new(&filled(0x22));
-    let (a, _) = evaluate_with_seed(&sk, b"a", &[1; 16]);
-    let (b, _) = evaluate_with_seed(&sk, b"b", &[1; 16]);
+    let (a, _) = sk.evaluate_with_seed(b"a", &[1; 16]);
+    let (b, _) = sk.evaluate_with_seed(b"b", &[1; 16]);
     assert_ne!(a, b);
 }
 
@@ -96,20 +96,20 @@ fn known_input_attack_does_not_apply() {
     let sk = SecretKey::new(&filled(0x33));
     let pk = sk.public_key();
     let attack_input: Vec<u8> = KEY_COMMIT_BLOCK.iter().zip(pk.as_bytes()).map(|(a, b)| a ^ b).collect();
-    let (out, proof) = evaluate_with_seed(&sk, &attack_input, &[5; 16]);
+    let (out, proof) = sk.evaluate_with_seed(&attack_input, &[5; 16]);
     assert_ne!(out, *pk.as_bytes());
-    assert_eq!(verify(&pk, &attack_input, &out, &proof), Ok(()));
+    assert_eq!(pk.verify(&attack_input, &out, &proof), Ok(()));
 }
 
 #[test]
 fn rejects_tampered_proof() {
     let sk = SecretKey::new(&filled(0x55));
     let pk = sk.public_key();
-    let (out, proof) = evaluate_with_seed(&sk, b"input", &[9; 16]);
+    let (out, proof) = sk.evaluate_with_seed(b"input", &[9; 16]);
     for off in [0, PROOF_BYTES / 2, PROOF_BYTES - 1] {
         let mut bad = proof;
         bad[off] ^= 1;
-        assert_eq!(verify(&pk, b"input", &out, &bad), Err(Error::InvalidProof), "offset {off}");
+        assert_eq!(pk.verify(b"input", &out, &bad), Err(Error::InvalidProof), "offset {off}");
     }
 }
 
@@ -118,16 +118,16 @@ fn random_key_and_rng() {
     let mut rng = rand::rng();
     let sk = SecretKey::generate(&mut rng);
     let pk = sk.public_key();
-    let (out, proof) = evaluate(&sk, b"input", &mut rng);
-    assert_eq!(verify(&pk, b"input", &out, &proof), Ok(()));
+    let (out, proof) = sk.evaluate(b"input", &mut rng);
+    assert_eq!(pk.verify(b"input", &out, &proof), Ok(()));
 }
 
 #[test]
 fn zero_key_is_supported() {
     let sk = SecretKey::new(&[0; KEY_BYTES]);
     let pk = sk.public_key();
-    let (out, proof) = evaluate_with_seed(&sk, b"input", &[1; PROVE_SEED_BYTES]);
-    assert_eq!(verify(&pk, b"input", &out, &proof), Ok(()));
+    let (out, proof) = sk.evaluate_with_seed(b"input", &[1; PROVE_SEED_BYTES]);
+    assert_eq!(pk.verify(b"input", &out, &proof), Ok(()));
 }
 
 #[test]
@@ -135,24 +135,24 @@ fn batch_matches_individual_evaluations() {
     let sk = SecretKey::new(&filled(0x77));
     let pk = sk.public_key();
     let inputs: [&[u8]; 4] = [b"label 0", b"label 1", b"label 2", b"label 3"];
-    let (outputs, proof) = evaluate_batch_with_seed(&sk, &inputs, &[3; PROVE_SEED_BYTES]);
+    let (outputs, proof) = sk.evaluate_batch_with_seed(&inputs, &[3; PROVE_SEED_BYTES]);
     assert_eq!(outputs.len(), inputs.len());
     assert_eq!(proof.len(), proof_bytes(inputs.len()));
     for (input, output) in inputs.iter().zip(&outputs) {
-        let (single, _) = evaluate_with_seed(&sk, input, &[4; PROVE_SEED_BYTES]);
+        let (single, _) = sk.evaluate_with_seed(input, &[4; PROVE_SEED_BYTES]);
         assert_eq!(*output, single);
     }
-    assert_eq!(verify_batch(&pk, &inputs, &outputs, &proof), Ok(()));
+    assert_eq!(pk.verify_batch(&inputs, &outputs, &proof), Ok(()));
 
     // The batch is order-sensitive and binds every output and input.
     let reordered: [&[u8]; 4] = [inputs[1], inputs[0], inputs[2], inputs[3]];
-    assert_eq!(verify_batch(&pk, &reordered, &outputs, &proof), Err(Error::InvalidProof));
+    assert_eq!(pk.verify_batch(&reordered, &outputs, &proof), Err(Error::InvalidProof));
     let mut wrong_outputs = outputs.clone();
     wrong_outputs[2][0] ^= 1;
-    assert_eq!(verify_batch(&pk, &inputs, &wrong_outputs, &proof), Err(Error::InvalidProof));
+    assert_eq!(pk.verify_batch(&inputs, &wrong_outputs, &proof), Err(Error::InvalidProof));
     let mut wrong_inputs = inputs;
     wrong_inputs[3] = b"different label";
-    assert_eq!(verify_batch(&pk, &wrong_inputs, &outputs, &proof), Err(Error::InvalidProof));
+    assert_eq!(pk.verify_batch(&wrong_inputs, &outputs, &proof), Err(Error::InvalidProof));
 }
 
 #[test]
@@ -160,13 +160,13 @@ fn batch_rejects_tampered_proof() {
     let sk = SecretKey::new(&filled(0x88));
     let pk = sk.public_key();
     let inputs: [&[u8]; 2] = [b"a", b"b"];
-    let (outputs, proof) = evaluate_batch_with_seed(&sk, &inputs, &[8; PROVE_SEED_BYTES]);
+    let (outputs, proof) = sk.evaluate_batch_with_seed(&inputs, &[8; PROVE_SEED_BYTES]);
     for off in [0, proof.len() / 2, proof.len() - 1] {
         let mut bad = proof.clone();
         bad[off] ^= 1;
-        assert_eq!(verify_batch(&pk, &inputs, &outputs, &bad), Err(Error::InvalidProof), "offset {off}");
+        assert_eq!(pk.verify_batch(&inputs, &outputs, &bad), Err(Error::InvalidProof), "offset {off}");
     }
-    assert_eq!(verify_batch(&pk, &inputs, &outputs, &proof[..proof.len() - 1]), Err(Error::InvalidProof));
+    assert_eq!(pk.verify_batch(&inputs, &outputs, &proof[..proof.len() - 1]), Err(Error::InvalidProof));
 }
 
 #[test]
@@ -174,10 +174,10 @@ fn single_evaluation_is_batch_of_one() {
     let sk = SecretKey::new(&filled(0x99));
     let pk = sk.public_key();
     let input: &[u8] = b"input";
-    let (outputs, batch_proof) = evaluate_batch_with_seed(&sk, &[input], &[6; PROVE_SEED_BYTES]);
-    let (output, single_proof) = evaluate_with_seed(&sk, input, &[6; PROVE_SEED_BYTES]);
+    let (outputs, batch_proof) = sk.evaluate_batch_with_seed(&[input], &[6; PROVE_SEED_BYTES]);
+    let (output, single_proof) = sk.evaluate_with_seed(input, &[6; PROVE_SEED_BYTES]);
     assert_eq!(outputs, vec![output]);
     assert_eq!(single_proof.len(), PROOF_BYTES);
     assert_eq!(&batch_proof[..], &single_proof[..]);
-    assert_eq!(verify(&pk, input, &output, &single_proof), Ok(()));
+    assert_eq!(pk.verify(input, &output, &single_proof), Ok(()));
 }
