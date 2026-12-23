@@ -3,16 +3,16 @@
 
 //! A VRF ("Verifiable Random Function") inspired by [FAEST].
 //!
-//! The secret key is an AES-128 key `K` and the public key is `pub = AES(K, C)` where `C` is a
-//! public constant. To evaluate the VRF at `input`, the evaluator computes `output = AES(K,
-//! Hash(input))` and produces a proof of knowledge of `K` for which `output = AES(K, Hash(input))`
-//! and `pub = AES(K, C)`. Evaluation is also batchable, meaning the evaluates the function on
-//! multiple inputs and produces a single proof that covers all of them. This allows amortizing the
-//! cost of AES evaluation over multiple blocks.
+//! The secret key is an AES-128 key `K` and the public key is `pub = AES(K, Hash1(const))` where
+//! `const` is a public constant. To evaluate the VRF at `input`, the evaluator computes `output =
+//! AES(K, Hash2(input))` and produces a proof of knowledge of `K` for which `output = AES(K,
+//! Hash2(input))` and `pub = AES(K, Hash1(const))`. Evaluation is also batchable, meaning the
+//! evaluates the function on multiple inputs and produces a single proof that covers all of them.
+//! This allows amortizing the cost of AES evaluation over multiple blocks.
 //!
 //! [FAEST]: https://faest.info
 
-mod aes_circuit;
+mod aes;
 #[cfg(test)]
 mod tests;
 
@@ -22,34 +22,31 @@ use voleith::hash::Shake128;
 use voleith::qs::Qs;
 use voleith::{PROVE_SEED_BYTES, Relation};
 
-use aes_circuit::{
+use aes::{
     MIDDLE_STATES_BYTES, add_aes_constraints, add_key_schedule_constraints, encrypt_with_middle_states, expand_key,
 };
 
+// Domain separation tags follow [vole-mole]'s convention: two bytes to identify thee scheme (in
+// little-endian byte order); a byte for the version of the scheme; and a byte for the internal
+// purposes.
+//
+// [vole-mole]: <https://github.com/Moderation-of-unLinkable-Endorsements/vole-mole-rs>
 type Dst = [u8; 4];
-
 const VERSION: u8 = 0;
 const PROOF_DST: Dst = [0x05, 0x00, VERSION, 0x01];
 const EVAL_DST: Dst = [0x05, 0x00, VERSION, 0x02];
-const HASH_SUFFIX: u8 = 0x80;
-const KEY_COMMIT_BLOCK: [u8; BLOCK_BYTES] = {
-    const { assert!(VERSION < 100) };
-    let prefix = b"vole-vrf-";
-    let mut block = [0u8; BLOCK_BYTES];
-    let mut i = 0;
-    while i < prefix.len() {
-        block[i] = prefix[i];
-        i += 1;
-    }
-    block[prefix.len()] = b'0' + VERSION / 10;
-    block[prefix.len() + 1] = b'0' + VERSION % 10;
-    block
-};
+#[cfg(test)]
+const KEY_COMMIT_DST: Dst = [0x05, 0x00, VERSION, 0x03];
+
+const KEY_COMMIT_BLOCK: [u8; BLOCK_BYTES] =
+    [0x80, 0xae, 0x08, 0xca, 0x8f, 0xa3, 0xc4, 0x4b, 0xe3, 0xb8, 0xa2, 0x34, 0x37, 0x3b, 0x8b, 0x19];
 
 /// A SHAKE128 query framed as `DST || fields || HASH_SUFFIX`.
 struct Hash(Shake128);
 
 impl Hash {
+    const HASH_SUFFIX: u8 = 0x80;
+
     fn new(dst: &Dst) -> Self {
         let mut h = Shake128::new();
         h.update(dst);
@@ -64,7 +61,7 @@ impl Hash {
 
     fn finalize<const N: usize>(self) -> [u8; N] {
         let mut h = self.0;
-        h.update_byte(HASH_SUFFIX);
+        h.update_byte(Self::HASH_SUFFIX);
         h.finalize()
     }
 }
@@ -191,8 +188,8 @@ fn eval_block(input: &[u8]) -> [u8; BLOCK_BYTES] {
 
 /// AES-128 encryption of one block.
 fn encrypt_block(key: &[u8; KEY_BYTES], block: &[u8; BLOCK_BYTES]) -> [u8; BLOCK_BYTES] {
-    use aes::Aes128;
-    use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
+    use ::aes::Aes128;
+    use ::aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
     let cipher = Aes128::new(&Array::from(*key));
     let mut b = Array::from(*block);
     cipher.encrypt_block(&mut b);

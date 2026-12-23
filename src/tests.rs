@@ -1,7 +1,7 @@
 // Copyright (c) 2026 The vole-vrf Authors
 // SPDX-License-Identifier: BSD-3-Clause
 
-use super::aes_circuit::{
+use super::aes::{
     add_aes_constraints, add_key_schedule_constraints, encrypt_reference, encrypt_with_middle_states, expand_key,
 };
 use super::*;
@@ -69,6 +69,16 @@ impl Relation for FaestAesRelation {
         let (key_bits, round_key_bytes) = add_key_schedule_constraints(q, 0, 16);
         add_aes_constraints(q, &key_bits, &round_key_bytes, 56, &self.input, &self.output);
     }
+}
+
+#[test]
+fn key_commit_block_matches_hash() {
+    let mut h = Shake128::new();
+    h.update(&KEY_COMMIT_DST);
+    h.update(b"vole-vrf");
+    h.update_byte(Hash::HASH_SUFFIX);
+    let expected: [u8; BLOCK_BYTES] = h.finalize();
+    assert_eq!(KEY_COMMIT_BLOCK, expected);
 }
 
 #[test]

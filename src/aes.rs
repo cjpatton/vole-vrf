@@ -161,8 +161,8 @@ pub(super) fn encrypt_with_middle_states(
 /// Encrypt a single block with the `aes` crate, used to cross-check the reference round functions.
 #[cfg(test)]
 pub(super) fn encrypt_reference(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
-    use aes::Aes128;
-    use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
+    use ::aes::Aes128;
+    use ::aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
     let cipher = Aes128::new(&Array::from(*key));
     let mut b = Array::from(*block);
     cipher.encrypt_block(&mut b);
