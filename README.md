@@ -17,10 +17,8 @@ cost of AES evaluation over multiple blocks.
 ## Example
 
 ```rust
-use vole_vrf::SecretKey;
-
 let mut rng = rand::rng();
-let sk = SecretKey::generate(&mut rng);
+let sk = vole_vrf::SecretKey::generate(&mut rng);
 let pk = sk.public_key();
 
 let inputs: [&[u8]; _] = [b"do", b"good", b"be", b"good"];
