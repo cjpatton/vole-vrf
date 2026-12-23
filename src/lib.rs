@@ -16,7 +16,7 @@
 //!
 //! # Batching
 //!
-//! [`SecretKey::evaluate_batch`] evaluates many inputs in one proof. The AES key schedule is expanded and
+//! [`SecretKey::evaluate`] evaluates many inputs in one proof. The AES key schedule is expanded and
 //! proved once, then shared by one AES evaluation per input (`output[i] = AES(K, x[i])`), so the
 //! key-schedule witness and its constraints are amortized across the batch. Proof size still grows
 //! linearly in the number of inputs due to each input's committed intermediate AES states.
@@ -108,7 +108,6 @@ const PROOF_LAYOUT: Layout = voleith::layout::<VrfRelation<'static>>(witness_byt
 pub const PROOF_BYTES: usize = PROOF_LAYOUT.proof_bytes;
 
 pub type Output = [u8; OUTPUT_BYTES];
-pub type Proof = [u8; PROOF_BYTES];
 
 /// The length of a proof for a batch of `num_inputs` VRF inputs.
 pub fn proof_bytes(num_inputs: usize) -> usize {
@@ -160,29 +159,18 @@ impl SecretKey {
         PublicKey(encrypt_block(&self.0, &KEY_COMMIT_BLOCK))
     }
 
-    /// Evaluate the VRF at `input` with a freshly randomized proof.
-    pub fn evaluate(&self, input: &[u8], rng: &mut (impl CryptoRng + ?Sized)) -> (Output, Proof) {
-        let mut rho = [0u8; PROVE_SEED_BYTES];
-        rng.fill_bytes(&mut rho);
-        let (outputs, proof) = self.evaluate_batch_with_seed(&[input], &rho);
-        (outputs[0], proof.try_into().expect("internal error: proof length"))
-    }
-
     /// Evaluate the VRF at a batch of inputs with one randomized proof.
     ///
     /// The AES key schedule is shared across all inputs. Returns the outputs in the same order as
     /// `inputs`, and a proof of length [`proof_bytes`]`(inputs.len())`.
-    pub fn evaluate_batch(&self, inputs: &[&[u8]], rng: &mut (impl CryptoRng + ?Sized)) -> (Vec<Output>, Vec<u8>) {
+    pub fn evaluate(&self, inputs: &[&[u8]], rng: &mut (impl CryptoRng + ?Sized)) -> (Vec<Output>, Vec<u8>) {
         let mut rho = [0u8; PROVE_SEED_BYTES];
         rng.fill_bytes(&mut rho);
-        self.evaluate_batch_with_seed(inputs, &rho)
+        self.evaluate_with_seed(inputs, &rho)
     }
 
-    pub(crate) fn evaluate_batch_with_seed(
-        &self,
-        inputs: &[&[u8]],
-        rho: &[u8; PROVE_SEED_BYTES],
-    ) -> (Vec<Output>, Vec<u8>) {
+    /// Internal helper with a fixed prover seed.
+    pub(crate) fn evaluate_with_seed(&self, inputs: &[&[u8]], rho: &[u8; PROVE_SEED_BYTES]) -> (Vec<Output>, Vec<u8>) {
         let pk = self.public_key();
         let blocks: Vec<[u8; KEY_BYTES]> = inputs.iter().map(|input| eval_block(input)).collect();
         let outputs: Vec<Output> = blocks.iter().map(|block| encrypt_block(&self.0, block)).collect();
@@ -190,13 +178,6 @@ impl SecretKey {
         let rel = VrfRelation { pk: *pk.as_bytes(), blocks: &blocks, inputs, outputs: &outputs };
         let proof = voleith::prove(&rel, &w, rho);
         (outputs, proof)
-    }
-
-    /// Evaluate the VRF at `input` with a fixed prover seed. Only for tests.
-    #[cfg(test)]
-    pub(crate) fn evaluate_with_seed(&self, input: &[u8], rho: &[u8; PROVE_SEED_BYTES]) -> (Output, Proof) {
-        let (outputs, proof) = self.evaluate_batch_with_seed(&[input], rho);
-        (outputs[0], proof.try_into().expect("internal error: proof length"))
     }
 }
 
@@ -213,13 +194,8 @@ impl PublicKey {
         &self.0
     }
 
-    /// Verify a VRF proof for `input`, checking that it proves `output`.
-    pub fn verify(&self, input: &[u8], output: &Output, proof: &Proof) -> Result<(), Error> {
-        self.verify_batch(&[input], core::slice::from_ref(output), proof)
-    }
-
     /// Verify a batched VRF proof, checking that it proves each `outputs[i]` for `inputs[i]`.
-    pub fn verify_batch(&self, inputs: &[&[u8]], outputs: &[Output], proof: &[u8]) -> Result<(), Error> {
+    pub fn verify(&self, inputs: &[&[u8]], outputs: &[Output], proof: &[u8]) -> Result<(), Error> {
         if inputs.len() != outputs.len() || proof.len() != proof_bytes(inputs.len()) {
             return Err(Error::InvalidProof);
         }
