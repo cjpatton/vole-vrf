@@ -1,32 +1,14 @@
 // Copyright (c) 2026 The vole-vrf Authors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! A prototype post-quantum verifiable random function (VRF) from AES-128 and VOLE-in-the-Head.
+//! A VRF ("Verifiable Random Function") inspired by [FAEST].
 //!
-//! This is inspired by the [FAEST]-based VRF sketch in the Key Transparency mailing list thread
-//! "Post-Quantum Updates" (December 2026). The secret key is a uniform AES-128 key `K`; the public
-//! key commits to it as `Y0 = AES(K, c)` for a fixed public block `c`. To evaluate at an input
-//! `X`, hash `X` with domain separation to a block `x = H_eval(X)` and set `Y = AES(K, x)`. The
-//! proof proves knowledge of `K` such that both `Y0 = AES(K, c)` and `Y = AES(K, x)`.
-//!
-//! Unlike the sketch in the thread, the evaluation does not XOR any public-key value into the AES
-//! input. That sketch evaluated `Y = AES(K, X ^ Y0)`, which lets anyone predict `Y(X0 ^ Y0) = Y0`.
-//! The hash-to-block step also domain-separates evaluation inputs from the key commitment block,
-//! so no known input-output pair (`c, Y0`) is directly reachable as a VRF input.
-//!
-//! # Batching
-//!
-//! [`SecretKey::evaluate`] evaluates many inputs in one proof. The AES key schedule is expanded and
-//! proved once, then shared by one AES evaluation per input (`output[i] = AES(K, x[i])`), so the
-//! key-schedule witness and its constraints are amortized across the batch. Proof size still grows
-//! linearly in the number of inputs due to each input's committed intermediate AES states.
-//!
-//! # Prototype status
-//!
-//! The AES circuit follows the FAEST v3 arithmetization (`faest-arch-opt`): the key schedule
-//! commits the key and the first word of each expanded round key, and each encryption block
-//! commits four meet-in-the-middle states. A single evaluation's proof is about 5.9 kB with the
-//! `Em128f` parameters, and a 16-input batch is about 22 kB.
+//! The secret key is an AES-128 key `K` and the public key is `pub = AES(K, C)` where `C` is a
+//! public constant. To evaluate the VRF at `input`, the evaluator computes `output = AES(K,
+//! Hash(input))` and produces a proof of knowledge of `K` for which `output = AES(K, Hash(input))`
+//! and `pub = AES(K, C)`. Evaluation is also batchable, meaning the evaluates the function on
+//! multiple inputs and produces a single proof that covers all of them. This allows amortizing the
+//! cost of AES evaluation over multiple blocks.
 //!
 //! [FAEST]: https://faest.info
 
@@ -37,7 +19,6 @@ mod tests;
 use rand::CryptoRng;
 use vole_mole::voleith;
 use voleith::hash::Shake128;
-use voleith::params::Layout;
 use voleith::qs::Qs;
 use voleith::{PROVE_SEED_BYTES, Relation};
 
@@ -45,11 +26,25 @@ use aes_circuit::{
     MIDDLE_STATES_BYTES, add_aes_constraints, add_key_schedule_constraints, encrypt_with_middle_states, expand_key,
 };
 
-pub const VERSION: u8 = 0;
 type Dst = [u8; 4];
+
+const VERSION: u8 = 0;
 const PROOF_DST: Dst = [0x05, 0x00, VERSION, 0x01];
 const EVAL_DST: Dst = [0x05, 0x00, VERSION, 0x02];
 const HASH_SUFFIX: u8 = 0x80;
+const KEY_COMMIT_BLOCK: [u8; BLOCK_BYTES] = {
+    const { assert!(VERSION < 100) };
+    let prefix = b"vole-vrf-";
+    let mut block = [0u8; BLOCK_BYTES];
+    let mut i = 0;
+    while i < prefix.len() {
+        block[i] = prefix[i];
+        i += 1;
+    }
+    block[prefix.len()] = b'0' + VERSION / 10;
+    block[prefix.len() + 1] = b'0' + VERSION % 10;
+    block
+};
 
 /// A SHAKE128 query framed as `DST || fields || HASH_SUFFIX`.
 struct Hash(Shake128);
@@ -80,13 +75,9 @@ fn add_bit_constraints<Q: Qs>(q: &mut Q, n: usize) {
         q.add_bit_constraint(&b);
     }
 }
-pub const KEY_BYTES: usize = 16;
-pub const PUBLIC_KEY_BYTES: usize = 16;
-pub const OUTPUT_BYTES: usize = 16;
 
-/// Fixed public input for the key-commitment AES invocation.
-const KEY_COMMIT_BLOCK: [u8; KEY_BYTES] = *b"vole-mole-vrf-0\0";
-const _: () = assert!(KEY_COMMIT_BLOCK.len() == KEY_BYTES);
+pub const KEY_BYTES: usize = 16;
+pub const BLOCK_BYTES: usize = 16;
 
 // Witness layout: K || key-schedule words || middle states (key commitment) || middle states (input 0) || ...
 const WIT_OFF_KEY: usize = 0;
@@ -103,11 +94,6 @@ const fn witness_bytes_for(num_inputs: usize) -> usize {
 fn block_witness_offset(eval_index: usize) -> usize {
     WIT_OFF_BLOCKS + MIDDLE_STATES_BYTES * eval_index
 }
-
-const PROOF_LAYOUT: Layout = voleith::layout::<VrfRelation<'static>>(witness_bytes_for(1));
-pub const PROOF_BYTES: usize = PROOF_LAYOUT.proof_bytes;
-
-pub type Output = [u8; OUTPUT_BYTES];
 
 /// The length of a proof for a batch of `num_inputs` VRF inputs.
 pub fn proof_bytes(num_inputs: usize) -> usize {
@@ -163,17 +149,21 @@ impl SecretKey {
     ///
     /// The AES key schedule is shared across all inputs. Returns the outputs in the same order as
     /// `inputs`, and a proof of length [`proof_bytes`]`(inputs.len())`.
-    pub fn evaluate(&self, inputs: &[&[u8]], rng: &mut (impl CryptoRng + ?Sized)) -> (Vec<Output>, Vec<u8>) {
+    pub fn evaluate(&self, inputs: &[&[u8]], rng: &mut (impl CryptoRng + ?Sized)) -> (Vec<[u8; BLOCK_BYTES]>, Vec<u8>) {
         let mut rho = [0u8; PROVE_SEED_BYTES];
         rng.fill_bytes(&mut rho);
         self.evaluate_with_seed(inputs, &rho)
     }
 
     /// Internal helper with a fixed prover seed.
-    pub(crate) fn evaluate_with_seed(&self, inputs: &[&[u8]], rho: &[u8; PROVE_SEED_BYTES]) -> (Vec<Output>, Vec<u8>) {
+    pub(crate) fn evaluate_with_seed(
+        &self,
+        inputs: &[&[u8]],
+        rho: &[u8; PROVE_SEED_BYTES],
+    ) -> (Vec<[u8; BLOCK_BYTES]>, Vec<u8>) {
         let pk = self.public_key();
-        let blocks: Vec<[u8; KEY_BYTES]> = inputs.iter().map(|input| eval_block(input)).collect();
-        let outputs: Vec<Output> = blocks.iter().map(|block| encrypt_block(&self.0, block)).collect();
+        let blocks: Vec<[u8; BLOCK_BYTES]> = inputs.iter().map(|input| eval_block(input)).collect();
+        let outputs: Vec<[u8; BLOCK_BYTES]> = blocks.iter().map(|block| encrypt_block(&self.0, block)).collect();
         let w = encode_witness(self, pk.as_bytes(), &blocks, &outputs);
         let rel = VrfRelation { pk: *pk.as_bytes(), blocks: &blocks, inputs, outputs: &outputs };
         let proof = voleith::prove(&rel, &w, rho);
@@ -183,26 +173,26 @@ impl SecretKey {
 
 /// The VRF public key: `AES(K, KEY_COMMIT_BLOCK)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PublicKey([u8; PUBLIC_KEY_BYTES]);
+pub struct PublicKey([u8; BLOCK_BYTES]);
 
 impl PublicKey {
-    pub fn new(bytes: &[u8; PUBLIC_KEY_BYTES]) -> Self {
+    pub fn new(bytes: &[u8; BLOCK_BYTES]) -> Self {
         Self(*bytes)
     }
 
-    pub fn as_bytes(&self) -> &[u8; PUBLIC_KEY_BYTES] {
+    pub fn as_bytes(&self) -> &[u8; BLOCK_BYTES] {
         &self.0
     }
 
     /// Verify a batched VRF proof, checking that it proves each `outputs[i]` for `inputs[i]`.
-    pub fn verify(&self, inputs: &[&[u8]], outputs: &[Output], proof: &[u8]) -> Result<(), Error> {
+    pub fn verify(&self, inputs: &[&[u8]], outputs: &[[u8; BLOCK_BYTES]], proof: &[u8]) -> Result<(), Error> {
         if inputs.len() != outputs.len() || proof.len() != proof_bytes(inputs.len()) {
             return Err(Error::InvalidProof);
         }
         if inputs.iter().any(|input| u32::try_from(input.len()).is_err()) {
             return Err(Error::InvalidProof);
         }
-        let blocks: Vec<[u8; KEY_BYTES]> = inputs.iter().map(|input| eval_block(input)).collect();
+        let blocks: Vec<[u8; BLOCK_BYTES]> = inputs.iter().map(|input| eval_block(input)).collect();
         let rel = VrfRelation { pk: self.0, blocks: &blocks, inputs, outputs };
         if !voleith::verify(&rel, proof) {
             return Err(Error::InvalidProof);
@@ -212,14 +202,14 @@ impl PublicKey {
 }
 
 /// The AES evaluation input `x = H_eval(input)`.
-fn eval_block(input: &[u8]) -> [u8; KEY_BYTES] {
+fn eval_block(input: &[u8]) -> [u8; BLOCK_BYTES] {
     let mut h = Hash::new(&EVAL_DST);
     h.update_var(input);
     h.finalize()
 }
 
 /// AES-128 encryption of one block.
-fn encrypt_block(key: &[u8; KEY_BYTES], block: &[u8; KEY_BYTES]) -> Output {
+fn encrypt_block(key: &[u8; KEY_BYTES], block: &[u8; BLOCK_BYTES]) -> [u8; BLOCK_BYTES] {
     use aes::Aes128;
     use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
     let cipher = Aes128::new(&Array::from(*key));
@@ -229,10 +219,10 @@ fn encrypt_block(key: &[u8; KEY_BYTES], block: &[u8; KEY_BYTES]) -> Output {
 }
 
 struct VrfRelation<'a> {
-    pk: [u8; PUBLIC_KEY_BYTES],
-    blocks: &'a [[u8; KEY_BYTES]],
+    pk: [u8; BLOCK_BYTES],
+    blocks: &'a [[u8; BLOCK_BYTES]],
     inputs: &'a [&'a [u8]],
-    outputs: &'a [Output],
+    outputs: &'a [[u8; BLOCK_BYTES]],
 }
 
 impl Relation for VrfRelation<'_> {
@@ -271,9 +261,9 @@ impl Relation for VrfRelation<'_> {
 
 fn encode_witness(
     sk: &SecretKey,
-    pk: &[u8; PUBLIC_KEY_BYTES],
-    blocks: &[[u8; KEY_BYTES]],
-    outputs: &[Output],
+    pk: &[u8; BLOCK_BYTES],
+    blocks: &[[u8; BLOCK_BYTES]],
+    outputs: &[[u8; BLOCK_BYTES]],
 ) -> Vec<u8> {
     let mut w = vec![0u8; witness_bytes_for(blocks.len())];
     w[WIT_OFF_KEY..WIT_OFF_KEY + KEY_BYTES].copy_from_slice(&sk.0);
@@ -287,7 +277,7 @@ fn encode_witness(
     assert_eq!(&pk_ct[..], pk, "internal error: public key mismatch");
     let off = block_witness_offset(0);
     for (r, state) in pk_states.iter().enumerate() {
-        w[off + r * KEY_BYTES..off + (r + 1) * KEY_BYTES].copy_from_slice(state);
+        w[off + r * BLOCK_BYTES..off + (r + 1) * BLOCK_BYTES].copy_from_slice(state);
     }
 
     for (i, (block, output)) in blocks.iter().zip(outputs).enumerate() {
@@ -295,7 +285,7 @@ fn encode_witness(
         assert_eq!(&ct[..], &output[..], "internal error: output mismatch");
         let off = block_witness_offset(i + 1);
         for (r, state) in states.iter().enumerate() {
-            w[off + r * KEY_BYTES..off + (r + 1) * KEY_BYTES].copy_from_slice(state);
+            w[off + r * BLOCK_BYTES..off + (r + 1) * BLOCK_BYTES].copy_from_slice(state);
         }
     }
     w

@@ -11,12 +11,12 @@ fn filled<const N: usize>(start: u8) -> [u8; N] {
     core::array::from_fn(|i| start.wrapping_add(i as u8))
 }
 
-fn evaluate_one(sk: &SecretKey, input: &[u8], rho: &[u8; PROVE_SEED_BYTES]) -> (Output, Vec<u8>) {
+fn evaluate_one(sk: &SecretKey, input: &[u8], rho: &[u8; PROVE_SEED_BYTES]) -> ([u8; BLOCK_BYTES], Vec<u8>) {
     let (mut outputs, proof) = sk.evaluate_with_seed(&[input], rho);
     (outputs.remove(0), proof)
 }
 
-fn verify_one(pk: &PublicKey, input: &[u8], output: &Output, proof: &[u8]) -> Result<(), Error> {
+fn verify_one(pk: &PublicKey, input: &[u8], output: &[u8; BLOCK_BYTES], proof: &[u8]) -> Result<(), Error> {
     pk.verify(&[input], core::slice::from_ref(output), proof)
 }
 
@@ -73,7 +73,7 @@ impl Relation for FaestAesRelation {
 
 #[test]
 fn proof_sizes() {
-    assert_eq!(PROOF_BYTES, 5938);
+    assert_eq!(proof_bytes(1), 5938);
     assert_eq!(proof_bytes(16), 22258);
 }
 
@@ -123,7 +123,7 @@ fn evaluate_and_verify() {
     let pk = sk.public_key();
     let input = b"a key transparency label";
     let (out, proof) = evaluate_one(&sk, input, &[7; PROVE_SEED_BYTES]);
-    assert_eq!(proof.len(), PROOF_BYTES);
+    assert_eq!(proof.len(), proof_bytes(1));
     assert_eq!(verify_one(&pk, input, &out, &proof), Ok(()));
 
     // Wrong input, output, or key.
@@ -175,7 +175,7 @@ fn rejects_tampered_proof() {
     let sk = SecretKey::new(&filled(0x55));
     let pk = sk.public_key();
     let (out, proof) = evaluate_one(&sk, b"input", &[9; 16]);
-    for off in [0, PROOF_BYTES / 2, PROOF_BYTES - 1] {
+    for off in [0, proof_bytes(1) / 2, proof_bytes(1) - 1] {
         let mut bad = proof.clone();
         bad[off] ^= 1;
         assert_eq!(verify_one(&pk, b"input", &out, &bad), Err(Error::InvalidProof), "offset {off}");
@@ -246,6 +246,6 @@ fn single_input_batch() {
     let input: &[u8] = b"input";
     let (outputs, proof) = sk.evaluate_with_seed(&[input], &[6; PROVE_SEED_BYTES]);
     assert_eq!(outputs.len(), 1);
-    assert_eq!(proof.len(), PROOF_BYTES);
+    assert_eq!(proof.len(), proof_bytes(1));
     assert_eq!(pk.verify(&[input], &outputs, &proof), Ok(()));
 }
