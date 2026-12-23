@@ -12,8 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::aes_circuit::{encrypt_reference, encrypt_with_middle_states, expand_key};
+use super::aes_circuit::{
+    add_aes_constraints, add_key_schedule_constraints, encrypt_reference, encrypt_with_middle_states, expand_key,
+};
 use super::*;
+use vole_mole::voleith::qs::Qs;
 
 fn filled<const N: usize>(start: u8) -> [u8; N] {
     core::array::from_fn(|i| start.wrapping_add(i as u8))
@@ -25,6 +28,50 @@ const FIPS_PT: [u8; 16] =
     [0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d, 0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37, 0x07, 0x34];
 const FIPS_CT: [u8; 16] =
     [0x39, 0x25, 0x84, 0x1d, 0x02, 0xdc, 0x09, 0xfb, 0xdc, 0x11, 0x85, 0x97, 0x19, 0x6a, 0x0b, 0x32];
+
+// FAEST v3 test vector `faest_tvs<faest::v3::faest_128_s>` from
+// `faest-sign/faest-arch-opt` at commit 1d8330979cb467c54edac43ffe695da249fa3417
+// (`test/test_faest_v3_tvs.cpp`). `pk` is the AES input followed by the output, and `witness` is
+// the AES key, key-schedule first words, and four committed middle states.
+const FAEST_V3_PK: [u8; 32] = [
+    0xc1, 0xa3, 0xc0, 0x22, 0xe7, 0x18, 0x93, 0x5f, 0x46, 0x63, 0x03, 0x86, 0xaf, 0xa3, 0xd3, 0xf2, 0xe1, 0x57, 0x09,
+    0xfe, 0x67, 0xa8, 0xb5, 0x37, 0xb5, 0x35, 0x89, 0x15, 0x52, 0x4e, 0xb6, 0xf0,
+];
+const FAEST_V3_WITNESS: [u8; 120] = [
+    0xc0, 0x72, 0x0b, 0x10, 0xbf, 0x26, 0x6c, 0x19, 0x24, 0x18, 0x87, 0x72, 0xc5, 0x1f, 0xbe, 0x52, 0x01, 0xdc, 0x0b,
+    0xb6, 0x57, 0x84, 0x78, 0x79, 0xbc, 0xb6, 0x27, 0x08, 0x22, 0x85, 0xf6, 0x6f, 0x43, 0x2d, 0x60, 0x56, 0x9f, 0xc5,
+    0x2e, 0xe4, 0x78, 0x1a, 0x2b, 0x68, 0x7f, 0xe1, 0xea, 0x3d, 0x6a, 0x05, 0x3a, 0x77, 0x94, 0xa8, 0x8a, 0x86, 0x3d,
+    0xd5, 0x16, 0x1c, 0x47, 0x99, 0x22, 0xf2, 0x75, 0x6f, 0x09, 0xd6, 0xe7, 0x1d, 0xc7, 0x42, 0xaa, 0x32, 0x99, 0xc3,
+    0x3f, 0x42, 0x84, 0x1c, 0xfd, 0x5b, 0xdf, 0xba, 0x0c, 0x93, 0x83, 0xe8, 0x15, 0x5a, 0x7e, 0x0c, 0x7a, 0x29, 0xd6,
+    0xa0, 0x2a, 0x93, 0xb7, 0xf2, 0xeb, 0x6d, 0xad, 0x50, 0x5d, 0x90, 0x10, 0x0f, 0x9a, 0x45, 0x54, 0xee, 0x84, 0x1a,
+    0xed, 0x05, 0x02, 0x96, 0x78, 0x82,
+];
+
+struct FaestAesRelation {
+    input: [u8; 16],
+    output: [u8; 16],
+}
+
+impl Relation for FaestAesRelation {
+    type Params = voleith::Em128f;
+    const DST: Dst = *b"faes";
+    const QS_DEGREE: usize = QS_DEGREE;
+    const REUSE_CRT_WITNESS: bool = true;
+
+    fn witness_bytes(&self) -> usize {
+        120
+    }
+
+    fn hash_instance(&self, h: &mut Shake128) {
+        h.update(&self.input).update(&self.output);
+    }
+
+    fn constraints<Q: Qs>(&self, q: &mut Q, _chal2: &[u8; voleith::params::QS_CHALLENGE_BYTES]) {
+        crate::add_bit_constraints(q, 8 * 120);
+        let (key_bits, round_key_bytes) = add_key_schedule_constraints(q, 0, 16);
+        add_aes_constraints(q, &key_bits, &round_key_bytes, 56, &self.input, &self.output);
+    }
+}
 
 #[test]
 fn proof_sizes() {
@@ -46,6 +93,30 @@ fn aes_matches_fips_197() {
     let rks = expand_key(&key);
     let (_, ct) = encrypt_with_middle_states(&key, &block, &rks);
     assert_eq!(ct, encrypt_reference(&key, &block));
+}
+
+#[test]
+fn aes_matches_faest_v3_reference_vector() {
+    let input: [u8; 16] = FAEST_V3_PK[..16].try_into().unwrap();
+    let output: [u8; 16] = FAEST_V3_PK[16..].try_into().unwrap();
+    let key: [u8; 16] = FAEST_V3_WITNESS[..16].try_into().unwrap();
+
+    let rks = expand_key(&key);
+    for (i, rk) in rks.iter().enumerate() {
+        assert_eq!(&rk[..4], &FAEST_V3_WITNESS[16 + 4 * i..20 + 4 * i], "key schedule word {i}");
+    }
+
+    let (states, ct) = encrypt_with_middle_states(&key, &input, &rks);
+    assert_eq!(ct, output);
+    assert_eq!(encrypt_block(&key, &input), output);
+    for (i, state) in states.iter().enumerate() {
+        assert_eq!(&state[..], &FAEST_V3_WITNESS[56 + 16 * i..72 + 16 * i], "middle state {i}");
+    }
+
+    // The reference witness must satisfy our QuickSilver constraints.
+    let rel = FaestAesRelation { input, output };
+    let proof = voleith::prove(&rel, &FAEST_V3_WITNESS, &[0; PROVE_SEED_BYTES]);
+    assert!(voleith::verify(&rel, &proof));
 }
 
 #[test]
