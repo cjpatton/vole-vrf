@@ -1,0 +1,21 @@
+[package]
+name = "vole-vrf"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "A prototype post-quantum VRF from AES-128 and VOLE-in-the-Head"
+license = "Apache-2.0"
+
+[dependencies]
+aes = "0.9.4"
+rand_core = "0.10.1"
+# voleith is not yet in the public API on main.
+vole-mole = { git = "https://github.com/Moderation-of-unLinkable-Endorsements/vole-mole-rs", rev = "13f2cd2e30e785898d90a94ea39fb912f3b79673" }
+
+[dev-dependencies]
+criterion = { version = "0.7", default-features = false }
+getrandom = { version = "0.4.3", features = ["sys_rng"] }
+
+[[bench]]
+name = "vrf"
+harness = false
