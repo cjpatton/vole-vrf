@@ -23,7 +23,7 @@ let mut rng = rand::rng();
 let sk = vole_vrf::SecretKey::generate(&mut rng);
 let pk = sk.public_key();
 
-let inputs: [&[u8]; 3] = [b"label 0", b"label 1", b"label 2"];
+let inputs: [&[u8]; 3] = [b"do", b"good"];
 let (outputs, proof) = sk.evaluate_batch(&inputs, &mut rng);
 pk.verify_batch(&inputs, &outputs, &proof).unwrap();
 ```
