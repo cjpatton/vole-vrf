@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "A prototype post-quantum VRF from AES-128 and VOLE-in-the-Head"
-license = "Apache-2.0"
+license = "BSD-3-Clause"
 
 [dependencies]
 aes = "0.9.4"

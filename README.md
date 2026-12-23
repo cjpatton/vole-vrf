@@ -11,8 +11,8 @@ produces a single proof that covers all of them. This allows amortizing the
 cost of AES evaluation over multiple blocks.
 
 > [!WARNING]
-> This software is experimental. Neither the code nor the construction itself
-> has undergone security analysis.
+> This software is experimental and a work in progress. Neither the code nor
+> the construction itself has undergone security analysis.
 
 ## Example
 
@@ -30,4 +30,4 @@ pk.verify_batch(&inputs, &outputs, &proof).unwrap();
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+BSD-3-Clause. See [LICENSE](LICENSE).
