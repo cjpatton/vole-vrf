@@ -28,7 +28,7 @@ fn bench_vrf(c: &mut Criterion) {
         });
         let (outputs, proof) = sk.evaluate(&input_refs, &mut rng);
         g.bench_with_input(BenchmarkId::new("verify", n), &n, |b, _| {
-            b.iter(|| black_box(pk.verify(&input_refs, &outputs, &proof).unwrap()))
+            b.iter(|| black_box(pk.verify(&input_refs, &outputs, &proof)))
         });
     }
     g.finish();

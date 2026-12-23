@@ -100,22 +100,6 @@ pub fn proof_bytes(num_inputs: usize) -> usize {
     voleith::layout::<VrfRelation<'static>>(witness_bytes_for(num_inputs)).proof_bytes
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Error {
-    InvalidProof,
-}
-
-impl core::fmt::Display for Error {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self {
-            Error::InvalidProof => "VRF: invalid proof",
-        })
-    }
-}
-
-impl std::error::Error for Error {}
-
 /// The VRF secret key: a uniformly random AES-128 key.
 #[derive(Clone)]
 pub struct SecretKey([u8; KEY_BYTES]);
@@ -185,19 +169,16 @@ impl PublicKey {
     }
 
     /// Verify a batched VRF proof, checking that it proves each `outputs[i]` for `inputs[i]`.
-    pub fn verify(&self, inputs: &[&[u8]], outputs: &[[u8; BLOCK_BYTES]], proof: &[u8]) -> Result<(), Error> {
+    pub fn verify(&self, inputs: &[&[u8]], outputs: &[[u8; BLOCK_BYTES]], proof: &[u8]) -> bool {
         if inputs.len() != outputs.len() || proof.len() != proof_bytes(inputs.len()) {
-            return Err(Error::InvalidProof);
+            return false;
         }
         if inputs.iter().any(|input| u32::try_from(input.len()).is_err()) {
-            return Err(Error::InvalidProof);
+            return false;
         }
         let blocks: Vec<[u8; BLOCK_BYTES]> = inputs.iter().map(|input| eval_block(input)).collect();
         let rel = VrfRelation { pk: self.0, blocks: &blocks, inputs, outputs };
-        if !voleith::verify(&rel, proof) {
-            return Err(Error::InvalidProof);
-        }
-        Ok(())
+        voleith::verify(&rel, proof)
     }
 }
 

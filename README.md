@@ -25,7 +25,7 @@ let pk = sk.public_key();
 
 let inputs: [&[u8]; _] = [b"do", b"good", b"be", b"good"];
 let (outputs, proof) = sk.evaluate(&inputs, &mut rng);
-pk.verify(&inputs, &outputs, &proof).expect("proof is invalid");
+assert!(pk.verify(&inputs, &outputs, &proof));
 ```
 
 ## License
