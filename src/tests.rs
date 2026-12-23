@@ -115,7 +115,7 @@ fn rejects_tampered_proof() {
 
 #[test]
 fn random_key_and_rng() {
-    let mut rng = getrandom::rand_core::UnwrapErr(getrandom::SysRng);
+    let mut rng = rand::rng();
     let sk = SecretKey::generate(&mut rng);
     let pk = sk.public_key();
     let (out, proof) = evaluate(&sk, b"input", &mut rng);

@@ -17,15 +17,15 @@ cost of AES evaluation over multiple blocks.
 ## Example
 
 ```rust
-use getrandom::{SysRng, rand_core::UnwrapErr};
 use vole_vrf;
 
-let mut rng = UnwrapErr(SysRng);
+let mut rng = rand::rng();
 let sk = vole_vrf::SecretKey::generate(&mut rng);
 let pk = sk.public_key();
 
-let (output, proof) = vole_vrf::evaluate(&sk, b"a label", &mut rng);
-vole_vrf::verify(&pk, b"a label", &output, &proof).unwrap();
+let inputs: [&[u8]; 3] = [b"label 0", b"label 1", b"label 2"];
+let (outputs, proof) = vole_vrf::evaluate_batch(&sk, &inputs, &mut rng);
+vole_vrf::verify_batch(&pk, &inputs, &outputs, &proof).unwrap();
 ```
 
 ## License

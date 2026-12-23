@@ -15,7 +15,6 @@
 //! VRF batch evaluation and verification benchmarks.
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use getrandom::{SysRng, rand_core::UnwrapErr};
 use std::hint::black_box;
 use std::time::Duration;
 use vole_vrf as vrf;
@@ -27,7 +26,7 @@ fn filled<const N: usize>(start: u8) -> [u8; N] {
 fn bench_vrf(c: &mut Criterion) {
     let sk = vrf::SecretKey::new(&filled(0x60));
     let pk = sk.public_key();
-    let mut rng = UnwrapErr(SysRng);
+    let mut rng = rand::rng();
 
     let mut g = c.benchmark_group("vrf");
     g.sample_size(30).measurement_time(Duration::from_secs(2));

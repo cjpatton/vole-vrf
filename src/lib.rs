@@ -45,7 +45,7 @@ mod aes_circuit;
 #[cfg(test)]
 mod tests;
 
-use rand_core::CryptoRng;
+use rand::CryptoRng;
 use vole_mole::voleith;
 use voleith::hash::Shake128;
 use voleith::params::Layout;
