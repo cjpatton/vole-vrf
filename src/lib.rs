@@ -3,12 +3,9 @@
 
 //! A VRF ("Verifiable Random Function") inspired by [FAEST].
 //!
-//! The secret key is an AES-128 key `K` and the public key is `pub = AES(K, Hash1(const))` where
-//! `const` is a public constant. To evaluate the VRF at `input`, the evaluator computes `output =
-//! AES(K, Hash2(input))` and produces a proof of knowledge of `K` for which `output = AES(K,
-//! Hash2(input))` and `pub = AES(K, Hash1(const))`. Evaluation is also batchable, meaning the
-//! evaluates the function on multiple inputs and produces a single proof that covers all of them.
-//! This allows amortizing the cost of AES evaluation over multiple blocks.
+//! Each evaluator samples an AES-128 key `K` and an independent random block `X`, then publishes
+//! `(X, AES(K, X))`. For each input, the evaluator computes `AES(K, H(input))`. A single proof
+//! shows knowledge of the same `K` for the public key and every output in the batch.
 //!
 //! [FAEST]: https://faest.info
 
@@ -35,11 +32,6 @@ type Dst = [u8; 4];
 const VERSION: u8 = 0;
 const PROOF_DST: Dst = [0x05, 0x00, VERSION, 0x01];
 const EVAL_DST: Dst = [0x05, 0x00, VERSION, 0x02];
-#[cfg(test)]
-const KEY_COMMIT_DST: Dst = [0x05, 0x00, VERSION, 0x03];
-
-const KEY_COMMIT_BLOCK: [u8; BLOCK_BYTES] =
-    [0x80, 0xae, 0x08, 0xca, 0x8f, 0xa3, 0xc4, 0x4b, 0xe3, 0xb8, 0xa2, 0x34, 0x37, 0x3b, 0x8b, 0x19];
 
 /// A SHAKE128 query framed as `DST || fields || HASH_SUFFIX`.
 struct Hash(Shake128);
@@ -73,12 +65,14 @@ fn add_bit_constraints<Q: Qs>(q: &mut Q, n: usize) {
     }
 }
 
-pub const KEY_BYTES: usize = 16;
+const AES_KEY_BYTES: usize = 16;
 pub const BLOCK_BYTES: usize = 16;
+pub const SECRET_KEY_BYTES: usize = AES_KEY_BYTES + BLOCK_BYTES;
+pub const PUBLIC_KEY_BYTES: usize = 2 * BLOCK_BYTES;
 
 // Witness layout: K || key-schedule words || middle states (key commitment) || middle states (input 0) || ...
 const WIT_OFF_KEY: usize = 0;
-const WIT_OFF_KEY_SCHED: usize = WIT_OFF_KEY + KEY_BYTES;
+const WIT_OFF_KEY_SCHED: usize = WIT_OFF_KEY + AES_KEY_BYTES;
 const KEY_SCHED_WITNESS_BYTES: usize = 10 * 4;
 const WIT_OFF_BLOCKS: usize = WIT_OFF_KEY_SCHED + KEY_SCHED_WITNESS_BYTES;
 
@@ -97,9 +91,9 @@ pub fn proof_bytes(num_inputs: usize) -> usize {
     voleith::layout::<VrfRelation<'static>>(witness_bytes_for(num_inputs)).proof_bytes
 }
 
-/// The VRF secret key: a uniformly random AES-128 key.
+/// Encoded as `K || X`, where the AES-128 key and public block are independently uniform.
 #[derive(Clone)]
-pub struct SecretKey([u8; KEY_BYTES]);
+pub struct SecretKey([u8; SECRET_KEY_BYTES]);
 
 impl core::fmt::Debug for SecretKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -108,22 +102,30 @@ impl core::fmt::Debug for SecretKey {
 }
 
 impl SecretKey {
-    pub fn new(bytes: &[u8; KEY_BYTES]) -> Self {
+    pub fn new(bytes: &[u8; SECRET_KEY_BYTES]) -> Self {
         Self(*bytes)
     }
 
     pub fn generate(rng: &mut (impl CryptoRng + ?Sized)) -> Self {
-        let mut bytes = [0u8; KEY_BYTES];
+        let mut bytes = [0u8; SECRET_KEY_BYTES];
         rng.fill_bytes(&mut bytes);
         Self(bytes)
     }
 
-    pub fn to_bytes(&self) -> &[u8; KEY_BYTES] {
+    pub fn to_bytes(&self) -> &[u8; SECRET_KEY_BYTES] {
         &self.0
     }
 
+    fn aes_key(&self) -> &[u8; AES_KEY_BYTES] {
+        self.0.first_chunk().unwrap()
+    }
+
     pub fn public_key(&self) -> PublicKey {
-        PublicKey(encrypt_block(&self.0, &KEY_COMMIT_BLOCK))
+        let block = self.0.last_chunk().unwrap();
+        let mut bytes = [0; PUBLIC_KEY_BYTES];
+        bytes[..BLOCK_BYTES].copy_from_slice(block);
+        bytes[BLOCK_BYTES..].copy_from_slice(&encrypt_block(self.aes_key(), block));
+        PublicKey(bytes)
     }
 
     /// Evaluate the VRF at a batch of inputs with one randomized proof.
@@ -144,25 +146,33 @@ impl SecretKey {
     ) -> (Vec<[u8; BLOCK_BYTES]>, Vec<u8>) {
         let pk = self.public_key();
         let blocks: Vec<[u8; BLOCK_BYTES]> = inputs.iter().map(|input| eval_block(input)).collect();
-        let outputs: Vec<[u8; BLOCK_BYTES]> = blocks.iter().map(|block| encrypt_block(&self.0, block)).collect();
-        let w = encode_witness(self, pk.as_bytes(), &blocks, &outputs);
-        let rel = VrfRelation { pk: *pk.as_bytes(), blocks: &blocks, inputs, outputs: &outputs };
+        let outputs: Vec<[u8; BLOCK_BYTES]> = blocks.iter().map(|block| encrypt_block(self.aes_key(), block)).collect();
+        let w = encode_witness(self.aes_key(), &pk, &blocks, &outputs);
+        let rel = VrfRelation { pk, blocks: &blocks, inputs, outputs: &outputs };
         let proof = voleith::prove(&rel, &w, rho);
         (outputs, proof)
     }
 }
 
-/// The VRF public key: `AES(K, KEY_COMMIT_BLOCK)`.
+/// The VRF public key, encoded as `X || AES(K, X)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PublicKey([u8; BLOCK_BYTES]);
+pub struct PublicKey([u8; PUBLIC_KEY_BYTES]);
 
 impl PublicKey {
-    pub fn new(bytes: &[u8; BLOCK_BYTES]) -> Self {
+    pub fn new(bytes: &[u8; PUBLIC_KEY_BYTES]) -> Self {
         Self(*bytes)
     }
 
-    pub fn as_bytes(&self) -> &[u8; BLOCK_BYTES] {
+    pub fn as_bytes(&self) -> &[u8; PUBLIC_KEY_BYTES] {
         &self.0
+    }
+
+    fn plaintext(&self) -> &[u8; BLOCK_BYTES] {
+        self.0.first_chunk().unwrap()
+    }
+
+    fn ciphertext(&self) -> &[u8; BLOCK_BYTES] {
+        self.0.last_chunk().unwrap()
     }
 
     /// Verify a batched VRF proof, checking that it proves each `outputs[i]` for `inputs[i]`.
@@ -174,7 +184,7 @@ impl PublicKey {
             return false;
         }
         let blocks: Vec<[u8; BLOCK_BYTES]> = inputs.iter().map(|input| eval_block(input)).collect();
-        let rel = VrfRelation { pk: self.0, blocks: &blocks, inputs, outputs };
+        let rel = VrfRelation { pk: *self, blocks: &blocks, inputs, outputs };
         voleith::verify(&rel, proof)
     }
 }
@@ -187,7 +197,7 @@ fn eval_block(input: &[u8]) -> [u8; BLOCK_BYTES] {
 }
 
 /// AES-128 encryption of one block.
-fn encrypt_block(key: &[u8; KEY_BYTES], block: &[u8; BLOCK_BYTES]) -> [u8; BLOCK_BYTES] {
+fn encrypt_block(key: &[u8; AES_KEY_BYTES], block: &[u8; BLOCK_BYTES]) -> [u8; BLOCK_BYTES] {
     use ::aes::Aes128;
     use ::aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
     let cipher = Aes128::new(&Array::from(*key));
@@ -197,7 +207,7 @@ fn encrypt_block(key: &[u8; KEY_BYTES], block: &[u8; BLOCK_BYTES]) -> [u8; BLOCK
 }
 
 struct VrfRelation<'a> {
-    pk: [u8; BLOCK_BYTES],
+    pk: PublicKey,
     blocks: &'a [[u8; BLOCK_BYTES]],
     inputs: &'a [&'a [u8]],
     outputs: &'a [[u8; BLOCK_BYTES]],
@@ -216,7 +226,7 @@ impl Relation for VrfRelation<'_> {
 
     fn hash_instance(&self, h: &mut Shake128) {
         let num_inputs = u32::try_from(self.blocks.len()).expect("VRF batch longer than u32::MAX inputs");
-        h.update(&self.pk).update(&num_inputs.to_le_bytes());
+        h.update(self.pk.as_bytes()).update(&num_inputs.to_le_bytes());
         for (block, output) in self.blocks.iter().zip(self.outputs) {
             h.update(block).update(output);
         }
@@ -229,7 +239,14 @@ impl Relation for VrfRelation<'_> {
     fn constraints<Q: Qs>(&self, q: &mut Q, _chal2: &[u8; voleith::params::QS_CHALLENGE_BYTES]) {
         add_bit_constraints(q, 8 * self.witness_bytes());
         let (key_bits, round_key_bytes) = add_key_schedule_constraints(q, WIT_OFF_KEY, WIT_OFF_KEY_SCHED);
-        add_aes_constraints(q, &key_bits, &round_key_bytes, block_witness_offset(0), &KEY_COMMIT_BLOCK, &self.pk);
+        add_aes_constraints(
+            q,
+            &key_bits,
+            &round_key_bytes,
+            block_witness_offset(0),
+            self.pk.plaintext(),
+            self.pk.ciphertext(),
+        );
         for (i, (block, output)) in self.blocks.iter().zip(self.outputs).enumerate() {
             // The key commitment uses block witness offset 0; input `i` uses offset `i + 1`.
             add_aes_constraints(q, &key_bits, &round_key_bytes, block_witness_offset(i + 1), block, output);
@@ -238,28 +255,28 @@ impl Relation for VrfRelation<'_> {
 }
 
 fn encode_witness(
-    sk: &SecretKey,
-    pk: &[u8; BLOCK_BYTES],
+    key: &[u8; AES_KEY_BYTES],
+    pk: &PublicKey,
     blocks: &[[u8; BLOCK_BYTES]],
     outputs: &[[u8; BLOCK_BYTES]],
 ) -> Vec<u8> {
     let mut w = vec![0u8; witness_bytes_for(blocks.len())];
-    w[WIT_OFF_KEY..WIT_OFF_KEY + KEY_BYTES].copy_from_slice(&sk.0);
-    let rks = expand_key(&sk.0);
+    w[WIT_OFF_KEY..WIT_OFF_KEY + AES_KEY_BYTES].copy_from_slice(key);
+    let rks = expand_key(key);
     // The key-schedule witness holds the first word of each expanded round key.
     for (r, rk) in rks.iter().enumerate() {
         w[WIT_OFF_KEY_SCHED + 4 * r..WIT_OFF_KEY_SCHED + 4 * (r + 1)].copy_from_slice(&rk[..4]);
     }
 
-    let (pk_states, pk_ct) = encrypt_with_middle_states(&sk.0, &KEY_COMMIT_BLOCK, &rks);
-    assert_eq!(&pk_ct[..], pk, "internal error: public key mismatch");
+    let (pk_states, pk_ct) = encrypt_with_middle_states(key, pk.plaintext(), &rks);
+    assert_eq!(&pk_ct, pk.ciphertext(), "internal error: public key mismatch");
     let off = block_witness_offset(0);
     for (r, state) in pk_states.iter().enumerate() {
         w[off + r * BLOCK_BYTES..off + (r + 1) * BLOCK_BYTES].copy_from_slice(state);
     }
 
     for (i, (block, output)) in blocks.iter().zip(outputs).enumerate() {
-        let (states, ct) = encrypt_with_middle_states(&sk.0, block, &rks);
+        let (states, ct) = encrypt_with_middle_states(key, block, &rks);
         assert_eq!(&ct[..], &output[..], "internal error: output mismatch");
         let off = block_witness_offset(i + 1);
         for (r, state) in states.iter().enumerate() {

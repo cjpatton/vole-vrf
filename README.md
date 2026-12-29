@@ -2,13 +2,13 @@
 
 A VRF ("Verifiable Random Function") inspired by FAEST <https://faest.info/>.
 
-The secret key is an AES-128 key `K` and the public key is `pub = AES(K,
-Hash1(const))` where `const` is a public constant. To evaluate the VRF at
-`input`, the evaluator computes `output = AES(K, Hash2(input))` and produces a
-proof of knowledge of `K` for which `output = AES(K, Hash2(input))` and `pub =
-AES(K, Hash1(const))`. Evaluation is also batchable, meaning the evaluates the
-function on multiple inputs and produces a single proof that covers all of
-them. This allows amortizing the cost of AES evaluation over multiple blocks.
+Each evaluator samples an AES-128 key `K` and an independent random 16-byte
+block `X` once at key generation. The secret key is encoded as `K || X` and
+the public key as `X || AES(K, X)`.
+
+For each input, the evaluator computes `output = AES(K, H(input))`. A single
+proof shows knowledge of the same `K` for the public key and every output in
+the batch, sharing the cost of proving the AES key schedule.
 
 > [!WARNING]
 > This software is experimental and a work in progress. Neither the code nor

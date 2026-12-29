@@ -72,13 +72,11 @@ impl Relation for FaestAesRelation {
 }
 
 #[test]
-fn key_commit_block_matches_hash() {
-    let mut h = Shake128::new();
-    h.update(&KEY_COMMIT_DST);
-    h.update(b"vole-vrf");
-    h.update_byte(Hash::HASH_SUFFIX);
-    let expected: [u8; BLOCK_BYTES] = h.finalize();
-    assert_eq!(KEY_COMMIT_BLOCK, expected);
+fn public_key_matches_faest_v3() {
+    let mut bytes = [0; SECRET_KEY_BYTES];
+    bytes[..16].copy_from_slice(&FAEST_V3_WITNESS[..16]);
+    bytes[16..].copy_from_slice(&FAEST_V3_PK[..16]);
+    assert_eq!(SecretKey::new(&bytes).public_key().as_bytes(), &FAEST_V3_PK);
 }
 
 #[test]
@@ -156,7 +154,7 @@ fn output_is_deterministic_and_proof_is_randomized() {
     assert_ne!(proof1, proof2);
     assert_eq!(verify_one(&pk, input, &out1, &proof1), true);
     assert_eq!(verify_one(&pk, input, &out2, &proof2), true);
-    assert_eq!(out1, encrypt_block(sk.to_bytes(), &eval_block(input)));
+    assert_eq!(out1, encrypt_block(sk.aes_key(), &eval_block(input)));
 }
 
 #[test]
@@ -174,9 +172,9 @@ fn different_inputs_have_different_outputs() {
 fn known_input_attack_does_not_apply() {
     let sk = SecretKey::new(&filled(0x33));
     let pk = sk.public_key();
-    let attack_input: Vec<u8> = KEY_COMMIT_BLOCK.iter().zip(pk.as_bytes()).map(|(a, b)| a ^ b).collect();
+    let attack_input: Vec<u8> = pk.plaintext().iter().zip(pk.ciphertext()).map(|(a, b)| a ^ b).collect();
     let (out, proof) = evaluate_one(&sk, &attack_input, &[5; 16]);
-    assert_ne!(out, *pk.as_bytes());
+    assert_ne!(out, *pk.ciphertext());
     assert_eq!(verify_one(&pk, &attack_input, &out, &proof), true);
 }
 
@@ -199,12 +197,18 @@ fn random_key_and_rng() {
     let pk = sk.public_key();
     let inputs: [&[u8]; 1] = [b"input"];
     let (outputs, proof) = sk.evaluate(&inputs, &mut rng);
-    assert_eq!(pk.verify(&inputs, &outputs, &proof), true);
+    assert_eq!(SecretKey::new(sk.to_bytes()).public_key(), pk);
+    assert!(PublicKey::new(pk.as_bytes()).verify(&inputs, &outputs, &proof));
+    for offset in [0, BLOCK_BYTES] {
+        let mut bytes = *pk.as_bytes();
+        bytes[offset] ^= 1;
+        assert!(!PublicKey::new(&bytes).verify(&inputs, &outputs, &proof));
+    }
 }
 
 #[test]
 fn zero_key_is_supported() {
-    let sk = SecretKey::new(&[0; KEY_BYTES]);
+    let sk = SecretKey::new(&[0; SECRET_KEY_BYTES]);
     let pk = sk.public_key();
     let (out, proof) = evaluate_one(&sk, b"input", &[1; PROVE_SEED_BYTES]);
     assert_eq!(verify_one(&pk, b"input", &out, &proof), true);
