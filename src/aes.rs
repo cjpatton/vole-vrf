@@ -413,25 +413,21 @@ pub(super) fn add_key_schedule_constraints<Q: Qs>(
         inv[2] = q.bit_add_one(&inv[2]);
         inv_bits.push(inv);
     }
-    let inv_vals: Vec<Q::Val<1>> = inv_bits.iter().map(|bits| q.combine8::<1>(bits)).collect();
-
     for word_j in 0..10 {
         let i_wd = 12 + 16 * word_j;
-        let lhss: [Q::Val<1>; 4] = core::array::from_fn(|row| key_bytes[i_wd + (row + 1) % 4]);
-        let rhss: [Q::Val<1>; 4] = core::array::from_fn(|row| inv_vals[4 * word_j + row]);
         for row in 0..4 {
-            let x = lhss[row];
-            let y = rhss[row];
+            let index = i_wd + (row + 1) % 4;
+            let y_bits = &inv_bits[4 * word_j + row];
+            let x = key_bytes[index];
+            let y = q.combine8(y_bits);
+            // FAEST squares in the AES byte basis, keeping both squares linear.
+            let x2 = q.combine8(&square_8_bits(q, &key_bits[index]));
+            let y2 = q.combine8(&square_8_bits(q, y_bits));
             // x * y = 1, or x = y = 0 (the AES S-box maps zero to 0x63).
-            let x2 = q.val_mul::<1, 1, 2>(&x, &x);
-            let x2y = q.val_mul::<2, 1, 3>(&x2, &y);
-            let x_lift = q.val_lift::<1, 3>(&x);
-            q.add_constraint::<3>(&q.val_add(&x2y, &x_lift));
-
-            let y2 = q.val_mul::<1, 1, 2>(&y, &y);
-            let y2x = q.val_mul::<2, 1, 3>(&y2, &x);
-            let y_lift = q.val_lift::<1, 3>(&y);
-            q.add_constraint::<3>(&q.val_add(&y2x, &y_lift));
+            let x2y = q.val_mul::<1, 1, 2>(&x2, &y);
+            let xy2 = q.val_mul::<1, 1, 2>(&x, &y2);
+            q.add_constraint(&q.val_add(&x2y, &q.val_lift(&x)));
+            q.add_constraint(&q.val_add(&xy2, &q.val_lift(&y)));
         }
     }
 

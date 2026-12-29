@@ -80,6 +80,35 @@ fn public_key_matches_faest_v3() {
 }
 
 #[test]
+fn encoded_witness_matches_faest_v3() {
+    let key = FAEST_V3_WITNESS.first_chunk().unwrap();
+    let pk = PublicKey::new(&FAEST_V3_PK);
+    // With no evaluation blocks, the witness is exactly the FAEST key commitment.
+    assert_eq!(encode_witness(key, &pk, &[], &[]), FAEST_V3_WITNESS);
+}
+
+#[test]
+fn aes_constraints_match_faest_v3() {
+    use voleith::{block::Block, qs::Verifier};
+
+    // faest-arch-opt 1d8330979, v3::faest_128_s: run key_sched_constraints
+    // then enc_constraints_v3 (witness bit offset 448) on a degree-7 verifier
+    // with 160 constraints. Exclude FAEST's separate bit and key-space checks.
+    // Fixed verifier keys make the check sensitive to the constraint polynomials
+    // and their order, even when the underlying AES witness is valid.
+    let keys: Vec<_> = (1..=960u64).map(|i| Block::from_u64(i, i.wrapping_mul(0x9e3779b97f4a7c15))).collect();
+    let delta = Block::from_bytes(&[0x42; 16]);
+    let challenge = filled::<56>(1);
+    let mut q = Verifier::new(&keys, delta, &challenge, QS_DEGREE);
+    let pk = PublicKey::new(&FAEST_V3_PK);
+    let (bits, bytes) = add_key_schedule_constraints(&mut q, 0, 16);
+    add_aes_constraints(&mut q, &bits, &bytes, 56, pk.plaintext(), pk.ciphertext());
+    let check = q.verify(&[Block::ZERO; 6], &[0; 96]);
+    let expected = [0x76, 0x48, 0xc7, 0xca, 0x29, 0x4d, 0x6c, 0xa4, 0xbb, 0x77, 0xb9, 0x63, 0xea, 0x0c, 0xdd, 0x14];
+    assert_eq!(check, expected);
+}
+
+#[test]
 fn proof_sizes() {
     assert_eq!(proof_bytes(1), 5938);
     assert_eq!(proof_bytes(16), 22258);
