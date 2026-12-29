@@ -5,7 +5,7 @@
 //!
 //! Each evaluator samples an AES-128 key `K` and an independent random block `X`, then publishes
 //! `(X, AES(K, X))`. For each input, the evaluator computes `AES(K, H(input))`. A single proof
-//! shows knowledge of the same `K` for the public key and every output in the batch.
+//! shows knowledge of the same `K` for the public key and every input/output pair in a batch.
 //!
 //! [FAEST]: https://faest.info
 
@@ -23,15 +23,15 @@ use aes::{
     MIDDLE_STATES_BYTES, add_aes_constraints, add_key_schedule_constraints, encrypt_with_middle_states, expand_key,
 };
 
-// Domain separation tags follow [vole-mole]'s convention: two bytes to identify thee scheme (in
-// little-endian byte order); a byte for the version of the scheme; and a byte for the internal
-// purposes.
+// Domain separation tags follow [vole-mole]'s convention: a randomly chosen, fixed
+// algorithm identifier (little-endian), a version byte, and a purpose byte.
 //
 // [vole-mole]: <https://github.com/Moderation-of-unLinkable-Endorsements/vole-mole-rs>
 type Dst = [u8; 4];
+const ALGORITHM_ID: [u8; 2] = 0x59fb_u16.to_le_bytes();
 const VERSION: u8 = 0;
-const PROOF_DST: Dst = [0x05, 0x00, VERSION, 0x01];
-const EVAL_DST: Dst = [0x05, 0x00, VERSION, 0x02];
+const PROOF_DST: Dst = [ALGORITHM_ID[0], ALGORITHM_ID[1], VERSION, 0x01];
+const EVAL_DST: Dst = [ALGORITHM_ID[0], ALGORITHM_ID[1], VERSION, 0x02];
 
 /// A SHAKE128 query framed as `DST || fields || HASH_SUFFIX`.
 struct Hash(Shake128);

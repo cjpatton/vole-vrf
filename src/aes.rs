@@ -1,17 +1,11 @@
 // Copyright (c) 2026 The vole-vrf Authors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! AES-128 and its QuickSilver arithmetization, following FAEST v3 (`faest-arch-opt`).
+//! AES-128 and its QuickSilver arithmetization, following FAEST v3.
 //!
-//! The key schedule uses the witness layout of FAEST's `owf_proof_key_sched.inc`: the AES key
-//! followed by the first word of each of the ten expanded round keys. The remaining round-key
-//! words are linear combinations, and the S-box relations for the ten witness words are checked
-//! with inverse constraints.
-//!
-//! Each encrypted block commits four intermediate states (the states after SubBytes and ShiftRows
-//! of rounds 2, 4, 6, and 8). Forward and backward round evaluations meet in the middle, as in
-//! `owf_proof_enc_v3.inc`. S-boxes are evaluated with the degree-7 conjugate/ζ construction of
-//! `owf_proof_tools.hpp`.
+//! The key schedule uses the witness layout of FAEST: the AES key followed by the first word of
+//! each of the ten expanded round keys. The remaining round-key words are linear combinations, and
+//! the S-box relations for the ten witness words are checked with inverse constraints.
 
 use vole_mole::voleith::block::Block;
 use vole_mole::voleith::gf128::embed8;

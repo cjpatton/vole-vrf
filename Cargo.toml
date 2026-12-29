@@ -9,7 +9,8 @@ license = "BSD-3-Clause"
 [dependencies]
 aes = "0.9.4"
 rand = "0.10"
-# voleith is not yet in the public API on main.
+# TODO(cjpatton) Point to the first release. This points to an unmerged branch that puts voleith in
+# the public API.
 vole-mole = { git = "https://github.com/Moderation-of-unLinkable-Endorsements/vole-mole-rs", rev = "13f2cd2e30e785898d90a94ea39fb912f3b79673" }
 
 [dev-dependencies]
