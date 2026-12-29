@@ -5,12 +5,14 @@ fn main() {
     let mut rng = rand::rng();
     let sk = vole_vrf::SecretKey::generate(&mut rng);
     let pk = sk.public_key();
-    let inputs: [&[u8]; _] = [b"do", b"good", b"be", b"good"];
-    let (outputs, proof) = sk.evaluate(&inputs, &mut rng);
-    assert!(pk.verify(&inputs, &outputs, &proof));
-
-    println!("Proof length: {}", proof.len());
-    for (x, y) in inputs.iter().zip(outputs) {
-        println!("{} {}", hex::encode(y), std::str::from_utf8(x).unwrap());
+    let labels: Vec<_> = (0..64).map(|i| format!("label {i}")).collect();
+    let inputs: Vec<_> = labels.iter().map(|label| label.as_bytes()).collect();
+    println!("Batch size  Proof bytes  Bytes per input");
+    for n in [1, 2, 4, 8, 16, 32, 64] {
+        let batch = &inputs[..n];
+        let (outputs, proof) = sk.evaluate(batch, &mut rng);
+        assert!(pk.verify(batch, &outputs, &proof));
+        let bytes = proof.len();
+        println!("{n:>10}  {bytes:>11}  {:>15.2}", bytes as f64 / n as f64);
     }
 }

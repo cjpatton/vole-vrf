@@ -1,5 +1,6 @@
 # vole-vrf
 
+
 A VRF ("Verifiable Random Function") inspired by FAEST <https://faest.info/>.
 
 Each evaluator samples an AES-128 key `K` and an independent random 16-byte
@@ -9,7 +10,8 @@ the public key as `X || AES(K, X)`.
 For each input, the evaluator computes `output = AES(K, H(input))`. A single
 proof shows knowledge of the same `K` for the public key and every output in a
 batch of input/output pairs, amortizing the cost of proving the AES key
-schedule over multiple inputs.
+schedule over multiple inputs. Each input adds 1088 bytes to the proof
+(`cargo run --example batch --release`).
 
 > [!WARNING]
 > This software is experimental and a work in progress. Neither the code nor
