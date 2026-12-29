@@ -398,13 +398,16 @@ pub(super) fn add_key_schedule_constraints<Q: Qs>(
         }
         let zero = q.bit_const::<1>(false);
         let mut inv = [zero; 8];
+        #[allow(clippy::needless_range_loop)]
         for i in 0..8 {
             inv[(i + 1) % 8] = sbox_out[i];
         }
+        #[allow(clippy::needless_range_loop)]
         for i in 0..8 {
             let idx = (i + 3) % 8;
             inv[idx] = q.bit_add(&inv[idx], &sbox_out[i]);
         }
+        #[allow(clippy::needless_range_loop)]
         for i in 0..8 {
             let idx = (i + 6) % 8;
             inv[idx] = q.bit_add(&inv[idx], &sbox_out[i]);

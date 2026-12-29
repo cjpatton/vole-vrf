@@ -156,15 +156,15 @@ fn evaluate_and_verify() {
     let input = b"a key transparency label";
     let (out, proof) = evaluate_one(&sk, input, &[7; PROVE_SEED_BYTES]);
     assert_eq!(proof.len(), proof_bytes(1));
-    assert_eq!(verify_one(&pk, input, &out, &proof), true);
+    assert!(verify_one(&pk, input, &out, &proof));
 
     // Wrong input, output, or key.
-    assert_eq!(verify_one(&pk, b"another label", &out, &proof), false);
+    assert!(!verify_one(&pk, b"another label", &out, &proof));
     let mut bad_out = out;
     bad_out[0] ^= 1;
-    assert_eq!(verify_one(&pk, input, &bad_out, &proof), false);
+    assert!(!verify_one(&pk, input, &bad_out, &proof));
     let other = SecretKey::from_bytes(&filled(0x44)).unwrap().public_key();
-    assert_eq!(verify_one(&other, input, &out, &proof), false);
+    assert!(!verify_one(&other, input, &out, &proof));
 }
 
 #[test]
@@ -176,8 +176,8 @@ fn output_is_deterministic_and_proof_is_randomized() {
     let (out2, proof2) = evaluate_one(&sk, input, &[2; 16]);
     assert_eq!(out1, out2);
     assert_ne!(proof1, proof2);
-    assert_eq!(verify_one(&pk, input, &out1, &proof1), true);
-    assert_eq!(verify_one(&pk, input, &out2, &proof2), true);
+    assert!(verify_one(&pk, input, &out1, &proof1));
+    assert!(verify_one(&pk, input, &out2, &proof2));
     assert_eq!(out1, encrypt_block(sk.aes_key(), &eval_block(input)));
 }
 
@@ -199,7 +199,7 @@ fn known_input_attack_does_not_apply() {
     let attack_input: Vec<u8> = pk.plaintext().iter().zip(pk.ciphertext()).map(|(a, b)| a ^ b).collect();
     let (out, proof) = evaluate_one(&sk, &attack_input, &[5; 16]);
     assert_ne!(out, *pk.ciphertext());
-    assert_eq!(verify_one(&pk, &attack_input, &out, &proof), true);
+    assert!(verify_one(&pk, &attack_input, &out, &proof));
 }
 
 #[test]
@@ -210,7 +210,7 @@ fn rejects_tampered_proof() {
     for off in [0, proof_bytes(1) / 2, proof_bytes(1) - 1] {
         let mut bad = proof.clone();
         bad[off] ^= 1;
-        assert_eq!(verify_one(&pk, b"input", &out, &bad), false, "offset {off}");
+        assert!(!verify_one(&pk, b"input", &out, &bad), "offset {off}");
     }
 }
 
@@ -235,7 +235,7 @@ fn zero_key_is_supported() {
     let sk = SecretKey::from_bytes(&[0; SECRET_KEY_BYTES]).unwrap();
     let pk = sk.public_key();
     let (out, proof) = evaluate_one(&sk, b"input", &[1; PROVE_SEED_BYTES]);
-    assert_eq!(verify_one(&pk, b"input", &out, &proof), true);
+    assert!(verify_one(&pk, b"input", &out, &proof));
 }
 
 #[test]
@@ -265,17 +265,17 @@ fn batch_matches_individual_evaluations() {
         let (single, _) = evaluate_one(&sk, input, &[4; PROVE_SEED_BYTES]);
         assert_eq!(*output, single);
     }
-    assert_eq!(pk.verify(&inputs, b"", &outputs, &proof), true);
+    assert!(pk.verify(&inputs, b"", &outputs, &proof));
 
     // The batch is order-sensitive and binds every output and input.
     let reordered: [&[u8]; 4] = [inputs[1], inputs[0], inputs[2], inputs[3]];
-    assert_eq!(pk.verify(&reordered, b"", &outputs, &proof), false);
+    assert!(!pk.verify(&reordered, b"", &outputs, &proof));
     let mut wrong_outputs = outputs.clone();
     wrong_outputs[2][0] ^= 1;
-    assert_eq!(pk.verify(&inputs, b"", &wrong_outputs, &proof), false);
+    assert!(!pk.verify(&inputs, b"", &wrong_outputs, &proof));
     let mut wrong_inputs = inputs;
     wrong_inputs[3] = b"different label";
-    assert_eq!(pk.verify(&wrong_inputs, b"", &outputs, &proof), false);
+    assert!(!pk.verify(&wrong_inputs, b"", &outputs, &proof));
 }
 
 #[test]
@@ -287,9 +287,9 @@ fn batch_rejects_tampered_proof() {
     for off in [0, proof.len() / 2, proof.len() - 1] {
         let mut bad = proof.clone();
         bad[off] ^= 1;
-        assert_eq!(pk.verify(&inputs, b"", &outputs, &bad), false, "offset {off}");
+        assert!(!pk.verify(&inputs, b"", &outputs, &bad), "offset {off}");
     }
-    assert_eq!(pk.verify(&inputs, b"", &outputs, &proof[..proof.len() - 1]), false);
+    assert!(!pk.verify(&inputs, b"", &outputs, &proof[..proof.len() - 1]));
 }
 
 #[test]
@@ -300,5 +300,5 @@ fn single_input_batch() {
     let (outputs, proof) = sk.evaluate_with_seed(&[input], b"", &[6; PROVE_SEED_BYTES]);
     assert_eq!(outputs.len(), 1);
     assert_eq!(proof.len(), proof_bytes(1));
-    assert_eq!(pk.verify(&[input], b"", &outputs, &proof), true);
+    assert!(pk.verify(&[input], b"", &outputs, &proof));
 }
