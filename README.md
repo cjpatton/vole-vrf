@@ -1,7 +1,7 @@
 # vole-vrf
 
 
-A VRF ("Verifiable Random Function") inspired by FAEST <https://faest.info/>.
+A VRF ("Verifiable Random Function") inspired by FAEST (<https://faest.info/>).
 
 Each evaluator samples an AES-128 key `K` and an independent random 16-byte
 block `X` once at key generation. The secret key is encoded as `K || X` and
