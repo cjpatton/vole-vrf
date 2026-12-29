@@ -1,7 +1,6 @@
 # vole-vrf
 
-
-A VRF ("Verifiable Random Function") inspired by FAEST (<https://faest.info/>).
+A VRF ("Verifiable Random Function") based on FAEST (<https://faest.info/>).
 
 Each evaluator samples an AES key `K` and an input block `X` once at key
 generation. As in FAEST v3-128f, the secret key is encoded as `X || K` and the
@@ -39,13 +38,16 @@ use voleith::{L128, faest};
 let mut rng = rand::rng();
 let (pk, sk) = {
     let (sk, pk) = faest::keygen::<L128, _>(&mut rng);
-    let sk = vole_vrf::SecretKey::from_bytes(sk.as_bytes().try_into().unwrap()).unwrap();
+    let sk =
+        vole_vrf::SecretKey::from_bytes(sk.as_bytes().try_into().unwrap())
+            .unwrap();
     (pk, sk)
 };
 
 let msg = b"hello, FAEST!";
 let (_outputs, signature) = sk.evaluate(&[], msg, &mut rng);
-faest::verify(&faest::ParameterSet::<L128>::FAST, &pk, msg, &signature).unwrap();
+faest::verify(&faest::ParameterSet::<L128>::FAST, &pk, msg, &signature)
+    .unwrap();
 ```
 
 ## License
