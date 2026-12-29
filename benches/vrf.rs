@@ -24,11 +24,11 @@ fn bench_vrf(c: &mut Criterion) {
         let inputs: Vec<Vec<u8>> = (0..n).map(|i| format!("key transparency label {i}").into_bytes()).collect();
         let input_refs: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
         g.bench_with_input(BenchmarkId::new("evaluate", n), &n, |b, _| {
-            b.iter(|| black_box(sk.evaluate(&input_refs, &mut rng)))
+            b.iter(|| black_box(sk.evaluate(&input_refs, b"", &mut rng)))
         });
-        let (outputs, proof) = sk.evaluate(&input_refs, &mut rng);
+        let (outputs, proof) = sk.evaluate(&input_refs, b"", &mut rng);
         g.bench_with_input(BenchmarkId::new("verify", n), &n, |b, _| {
-            b.iter(|| black_box(pk.verify(&input_refs, &outputs, &proof)))
+            b.iter(|| black_box(pk.verify(&input_refs, b"", &outputs, &proof)))
         });
     }
     g.finish();

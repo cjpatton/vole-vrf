@@ -138,24 +138,31 @@ impl SecretKey {
     /// Evaluate the VRF at a batch of inputs with one randomized proof.
     ///
     /// The AES key schedule is shared across all inputs. Returns the outputs in the same order as
-    /// `inputs`, and a proof of length [`proof_bytes`]`(inputs.len())`.
-    pub fn evaluate(&self, inputs: &[&[u8]], rng: &mut (impl CryptoRng + ?Sized)) -> (Vec<[u8; BLOCK_BYTES]>, Vec<u8>) {
+    /// `inputs`, and a proof of length [`proof_bytes`]`(inputs.len())`. Additional authenticated
+    /// data (`aad`) is bound to the proof but does not affect the outputs.
+    pub fn evaluate(
+        &self,
+        inputs: &[&[u8]],
+        aad: &[u8],
+        rng: &mut (impl CryptoRng + ?Sized),
+    ) -> (Vec<[u8; BLOCK_BYTES]>, Vec<u8>) {
         let mut rho = [0u8; PROVE_SEED_BYTES];
         rng.fill_bytes(&mut rho);
-        self.evaluate_with_seed(inputs, &rho)
+        self.evaluate_with_seed(inputs, aad, &rho)
     }
 
     /// Internal helper with a fixed prover seed.
     pub(crate) fn evaluate_with_seed(
         &self,
         inputs: &[&[u8]],
+        aad: &[u8],
         rho: &[u8; PROVE_SEED_BYTES],
     ) -> (Vec<[u8; BLOCK_BYTES]>, Vec<u8>) {
         let pk = self.public_key();
         let blocks: Vec<[u8; BLOCK_BYTES]> = inputs.iter().map(|input| eval_block(input)).collect();
         let outputs: Vec<[u8; BLOCK_BYTES]> = blocks.iter().map(|block| encrypt_block(self.aes_key(), block)).collect();
         let w = encode_witness(self.aes_key(), &pk, &blocks, &outputs);
-        let rel = VrfRelation { pk, blocks: &blocks, inputs, outputs: &outputs };
+        let rel = VrfRelation { pk, blocks: &blocks, inputs, aad, outputs: &outputs };
         let proof = voleith::prove(&rel, &w, rho);
         (outputs, proof)
     }
@@ -183,7 +190,8 @@ impl PublicKey {
     }
 
     /// Verify a batched VRF proof, checking that it proves each `outputs[i]` for `inputs[i]`.
-    pub fn verify(&self, inputs: &[&[u8]], outputs: &[[u8; BLOCK_BYTES]], proof: &[u8]) -> bool {
+    /// Supply the same `aad` used by [`SecretKey::evaluate`].
+    pub fn verify(&self, inputs: &[&[u8]], aad: &[u8], outputs: &[[u8; BLOCK_BYTES]], proof: &[u8]) -> bool {
         if inputs.len() != outputs.len() || proof.len() != proof_bytes(inputs.len()) {
             return false;
         }
@@ -191,7 +199,7 @@ impl PublicKey {
             return false;
         }
         let blocks: Vec<[u8; BLOCK_BYTES]> = inputs.iter().map(|input| eval_block(input)).collect();
-        let rel = VrfRelation { pk: *self, blocks: &blocks, inputs, outputs };
+        let rel = VrfRelation { pk: *self, blocks: &blocks, inputs, aad, outputs };
         voleith::verify(&rel, proof)
     }
 }
@@ -217,6 +225,7 @@ struct VrfRelation<'a> {
     pk: PublicKey,
     blocks: &'a [[u8; BLOCK_BYTES]],
     inputs: &'a [&'a [u8]],
+    aad: &'a [u8],
     outputs: &'a [[u8; BLOCK_BYTES]],
 }
 
@@ -240,6 +249,8 @@ impl Relation for VrfRelation<'_> {
     fn hash_instance(&self, h: &mut Shake128) {
         h.update(self.pk.as_bytes());
         if self.blocks.is_empty() {
+            // FAEST hashes the public key followed by the unframed message.
+            h.update(self.aad);
             return;
         }
         let num_inputs = u32::try_from(self.blocks.len()).expect("VRF batch longer than u32::MAX inputs");
@@ -251,7 +262,8 @@ impl Relation for VrfRelation<'_> {
             let len = u32::try_from(input.len()).expect("VRF input longer than u32::MAX bytes");
             h.update(&len.to_le_bytes()).update(input);
         }
-        h.update(&PROOF_DST);
+        // The input count and lengths delimit the batch; only the fixed tag follows AAD.
+        h.update(self.aad).update(&PROOF_DST);
     }
 
     fn constraints<Q: Qs>(&self, q: &mut Q, _chal2: &[u8; voleith::params::QS_CHALLENGE_BYTES]) {

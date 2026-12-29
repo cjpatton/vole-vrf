@@ -9,9 +9,11 @@ fn faest_verifies_empty_batch() {
     let mut rng = rand::rng();
     let sk = SecretKey::generate(&mut rng);
     let pk = faest::PublicKey::<L128>::from_bytes(sk.public_key().as_bytes()).unwrap();
-    let (outputs, proof) = sk.evaluate(&[], &mut rng);
-    assert!(outputs.is_empty());
-    faest::verify(&faest::ParameterSet::<L128>::FAST, &pk, b"", &proof).unwrap();
+    for message in [b"".as_slice(), b"hello\0\xff", &[0x42; 512]] {
+        let (outputs, proof) = sk.evaluate(&[], message, &mut rng);
+        assert!(outputs.is_empty());
+        faest::verify(&faest::ParameterSet::<L128>::FAST, &pk, message, &proof).unwrap();
+    }
 }
 
 #[test]
@@ -24,7 +26,8 @@ fn vrf_verifies_faest_signature() {
 
     let set = faest::ParameterSet::<L128>::FAST;
     let signature = faest::sign(&set, &sk, b"", &mut rng).unwrap();
-    assert!(vrf_pk.verify(&[], &[], &signature));
+    assert!(vrf_pk.verify(&[], b"", &[], &signature));
     let other = faest::sign(&set, &sk, b"not empty", &mut rng).unwrap();
-    assert!(!vrf_pk.verify(&[], &[], &other));
+    assert!(vrf_pk.verify(&[], b"not empty", &[], &other));
+    assert!(!vrf_pk.verify(&[], b"", &[], &other));
 }

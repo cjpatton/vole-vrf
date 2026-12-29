@@ -13,12 +13,12 @@ fn filled<const N: usize>(start: u8) -> [u8; N] {
 }
 
 fn evaluate_one(sk: &SecretKey, input: &[u8], rho: &[u8; PROVE_SEED_BYTES]) -> ([u8; BLOCK_BYTES], Vec<u8>) {
-    let (mut outputs, proof) = sk.evaluate_with_seed(&[input], rho);
+    let (mut outputs, proof) = sk.evaluate_with_seed(&[input], b"", rho);
     (outputs.remove(0), proof)
 }
 
 fn verify_one(pk: &PublicKey, input: &[u8], output: &[u8; BLOCK_BYTES], proof: &[u8]) -> bool {
-    pk.verify(&[input], core::slice::from_ref(output), proof)
+    pk.verify(&[input], b"", core::slice::from_ref(output), proof)
 }
 
 const FIPS_KEY: [u8; 16] =
@@ -67,15 +67,15 @@ fn empty_batch_matches_faest_v3() {
     // Generated and verified by faest-arch-opt 1d8330979:
     // faest_sign<v3::faest_128_f>(sig, msg, 0, bytes, rho, 16), rho = 00..0f.
     let signature = include_bytes!("../testdata/faest-128f-empty.sig");
-    let (outputs, proof) = sk.evaluate_with_seed(&[], &filled(0));
+    let (outputs, proof) = sk.evaluate_with_seed(&[], b"", &filled(0));
     assert!(outputs.is_empty());
     assert_eq!(proof.len(), signature.len());
     assert_eq!(proof.iter().zip(signature).position(|(a, b)| a != b), None, "first differing byte");
-    assert!(pk.verify(&[], &[], signature));
+    assert!(pk.verify(&[], b"", &[], signature));
     let mut tampered = *signature;
     tampered[0] ^= 1;
-    assert!(!pk.verify(&[], &[], &tampered));
-    assert!(!pk.verify(&[b""], &[[0; BLOCK_BYTES]], signature));
+    assert!(!pk.verify(&[], b"", &[], &tampered));
+    assert!(!pk.verify(&[b""], b"", &[[0; BLOCK_BYTES]], signature));
 }
 
 #[test]
@@ -220,13 +220,13 @@ fn random_key_and_rng() {
     let sk = SecretKey::generate(&mut rng);
     let pk = sk.public_key();
     let inputs: [&[u8]; 1] = [b"input"];
-    let (outputs, proof) = sk.evaluate(&inputs, &mut rng);
+    let (outputs, proof) = sk.evaluate(&inputs, b"", &mut rng);
     assert_eq!(SecretKey::from_bytes(sk.to_bytes()).unwrap().public_key(), pk);
-    assert!(PublicKey::new(pk.as_bytes()).verify(&inputs, &outputs, &proof));
+    assert!(PublicKey::new(pk.as_bytes()).verify(&inputs, b"", &outputs, &proof));
     for offset in [0, BLOCK_BYTES] {
         let mut bytes = *pk.as_bytes();
         bytes[offset] ^= 1;
-        assert!(!PublicKey::new(&bytes).verify(&inputs, &outputs, &proof));
+        assert!(!PublicKey::new(&bytes).verify(&inputs, b"", &outputs, &proof));
     }
 }
 
@@ -239,28 +239,43 @@ fn zero_key_is_supported() {
 }
 
 #[test]
+fn aad_binds_the_proof_but_not_the_outputs() {
+    let mut rng = rand::rng();
+    let sk = SecretKey::generate(&mut rng);
+    let pk = sk.public_key();
+    let inputs: [&[u8]; 2] = [b"first", b"second"];
+    let aad = b"round\0\xff";
+    let (outputs, proof) = sk.evaluate(&inputs, aad, &mut rng);
+    let (without_aad, _) = sk.evaluate(&inputs, b"", &mut rng);
+    assert_eq!(outputs, without_aad);
+    assert!(pk.verify(&inputs, aad, &outputs, &proof));
+    assert!(!pk.verify(&inputs, b"round\0\xfe", &outputs, &proof));
+    assert!(!pk.verify(&inputs, b"", &outputs, &proof));
+}
+
+#[test]
 fn batch_matches_individual_evaluations() {
     let sk = SecretKey::from_bytes(&filled(0x78)).unwrap();
     let pk = sk.public_key();
     let inputs: [&[u8]; 4] = [b"label 0", b"label 1", b"label 2", b"label 3"];
-    let (outputs, proof) = sk.evaluate_with_seed(&inputs, &[3; PROVE_SEED_BYTES]);
+    let (outputs, proof) = sk.evaluate_with_seed(&inputs, b"", &[3; PROVE_SEED_BYTES]);
     assert_eq!(outputs.len(), inputs.len());
     assert_eq!(proof.len(), proof_bytes(inputs.len()));
     for (input, output) in inputs.iter().zip(&outputs) {
         let (single, _) = evaluate_one(&sk, input, &[4; PROVE_SEED_BYTES]);
         assert_eq!(*output, single);
     }
-    assert_eq!(pk.verify(&inputs, &outputs, &proof), true);
+    assert_eq!(pk.verify(&inputs, b"", &outputs, &proof), true);
 
     // The batch is order-sensitive and binds every output and input.
     let reordered: [&[u8]; 4] = [inputs[1], inputs[0], inputs[2], inputs[3]];
-    assert_eq!(pk.verify(&reordered, &outputs, &proof), false);
+    assert_eq!(pk.verify(&reordered, b"", &outputs, &proof), false);
     let mut wrong_outputs = outputs.clone();
     wrong_outputs[2][0] ^= 1;
-    assert_eq!(pk.verify(&inputs, &wrong_outputs, &proof), false);
+    assert_eq!(pk.verify(&inputs, b"", &wrong_outputs, &proof), false);
     let mut wrong_inputs = inputs;
     wrong_inputs[3] = b"different label";
-    assert_eq!(pk.verify(&wrong_inputs, &outputs, &proof), false);
+    assert_eq!(pk.verify(&wrong_inputs, b"", &outputs, &proof), false);
 }
 
 #[test]
@@ -268,13 +283,13 @@ fn batch_rejects_tampered_proof() {
     let sk = SecretKey::from_bytes(&filled(0x88)).unwrap();
     let pk = sk.public_key();
     let inputs: [&[u8]; 2] = [b"a", b"b"];
-    let (outputs, proof) = sk.evaluate_with_seed(&inputs, &[8; PROVE_SEED_BYTES]);
+    let (outputs, proof) = sk.evaluate_with_seed(&inputs, b"", &[8; PROVE_SEED_BYTES]);
     for off in [0, proof.len() / 2, proof.len() - 1] {
         let mut bad = proof.clone();
         bad[off] ^= 1;
-        assert_eq!(pk.verify(&inputs, &outputs, &bad), false, "offset {off}");
+        assert_eq!(pk.verify(&inputs, b"", &outputs, &bad), false, "offset {off}");
     }
-    assert_eq!(pk.verify(&inputs, &outputs, &proof[..proof.len() - 1]), false);
+    assert_eq!(pk.verify(&inputs, b"", &outputs, &proof[..proof.len() - 1]), false);
 }
 
 #[test]
@@ -282,8 +297,8 @@ fn single_input_batch() {
     let sk = SecretKey::from_bytes(&filled(0x99)).unwrap();
     let pk = sk.public_key();
     let input: &[u8] = b"input";
-    let (outputs, proof) = sk.evaluate_with_seed(&[input], &[6; PROVE_SEED_BYTES]);
+    let (outputs, proof) = sk.evaluate_with_seed(&[input], b"", &[6; PROVE_SEED_BYTES]);
     assert_eq!(outputs.len(), 1);
     assert_eq!(proof.len(), proof_bytes(1));
-    assert_eq!(pk.verify(&[input], &outputs, &proof), true);
+    assert_eq!(pk.verify(&[input], b"", &outputs, &proof), true);
 }

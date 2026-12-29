@@ -10,8 +10,8 @@ fn main() {
     println!("Batch size  Proof bytes  Bytes per input");
     for n in [1, 2, 4, 8, 16, 32, 64] {
         let batch = &inputs[..n];
-        let (outputs, proof) = sk.evaluate(batch, &mut rng);
-        assert!(pk.verify(batch, &outputs, &proof));
+        let (outputs, proof) = sk.evaluate(batch, b"", &mut rng);
+        assert!(pk.verify(batch, b"", &outputs, &proof));
         let bytes = proof.len();
         println!("{n:>10}  {bytes:>11}  {:>15.2}", bytes as f64 / n as f64);
     }

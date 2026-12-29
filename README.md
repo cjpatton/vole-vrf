@@ -17,17 +17,18 @@ schedule over multiple inputs. Each input adds 1088 bytes to the proof
 > This software is experimental and a work in progress. Neither the code nor
 > the construction itself has undergone security analysis.
 
-## Example
+## Examples
 
-Usage:
+Basic usage:
 
 ```rust
 let mut rng = rand::rng();
 let sk = vole_vrf::SecretKey::generate(&mut rng);
 let pk = sk.public_key();
+
 let inputs: [&[u8]; _] = [b"do", b"good", b"be", b"good"];
-let (outputs, proof) = sk.evaluate(&inputs, &mut rng);
-assert!(pk.verify(&inputs, &outputs, &proof));
+let (outputs, proof) = sk.evaluate(&inputs, b"aad", &mut rng);
+assert!(pk.verify(&inputs, b"aad", &outputs, &proof));
 ```
 
 Evaluating an empty batch produces a FAEST signature:
@@ -42,9 +43,9 @@ let (pk, sk) = {
     (pk, sk)
 };
 
-let (outputs, signature) = sk.evaluate(&[], &mut rng);
-assert!(outputs.is_empty());
-faest::verify(&faest::ParameterSet::<L128>::FAST, &pk, b"", &signature).unwrap();
+let msg = b"hello, FAEST!";
+let (_outputs, signature) = sk.evaluate(&[], msg, &mut rng);
+faest::verify(&faest::ParameterSet::<L128>::FAST, &pk, msg, &signature).unwrap();
 ```
 
 ## License
