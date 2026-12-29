@@ -91,7 +91,7 @@ pub fn proof_bytes(num_inputs: usize) -> usize {
     voleith::layout::<VrfRelation<'static>>(witness_bytes_for(num_inputs)).proof_bytes
 }
 
-/// Encoded as `K || X`, where the AES-128 key and public block are independently uniform.
+/// FAEST v3-128f secret key, encoded as `X || K`.
 #[derive(Clone)]
 pub struct SecretKey([u8; SECRET_KEY_BYTES]);
 
@@ -102,14 +102,21 @@ impl core::fmt::Debug for SecretKey {
 }
 
 impl SecretKey {
-    pub fn new(bytes: &[u8; SECRET_KEY_BYTES]) -> Self {
-        Self(*bytes)
+    /// Decode a FAEST key. The two low bits of the first AES key byte cannot both be set.
+    pub fn from_bytes(bytes: &[u8; SECRET_KEY_BYTES]) -> Option<Self> {
+        (bytes[BLOCK_BYTES] & 3 != 3).then_some(Self(*bytes))
     }
 
     pub fn generate(rng: &mut (impl CryptoRng + ?Sized)) -> Self {
         let mut bytes = [0u8; SECRET_KEY_BYTES];
-        rng.fill_bytes(&mut bytes);
-        Self(bytes)
+        // FAEST samples K until valid, then draws X once.
+        loop {
+            rng.fill_bytes(&mut bytes[BLOCK_BYTES..]);
+            if let Some(mut sk) = Self::from_bytes(&bytes) {
+                rng.fill_bytes(&mut sk.0[..BLOCK_BYTES]);
+                return sk;
+            }
+        }
     }
 
     pub fn to_bytes(&self) -> &[u8; SECRET_KEY_BYTES] {
@@ -117,11 +124,11 @@ impl SecretKey {
     }
 
     fn aes_key(&self) -> &[u8; AES_KEY_BYTES] {
-        self.0.first_chunk().unwrap()
+        self.0.last_chunk().unwrap()
     }
 
     pub fn public_key(&self) -> PublicKey {
-        let block = self.0.last_chunk().unwrap();
+        let block = self.0.first_chunk().unwrap();
         let mut bytes = [0; PUBLIC_KEY_BYTES];
         bytes[..BLOCK_BYTES].copy_from_slice(block);
         bytes[BLOCK_BYTES..].copy_from_slice(&encrypt_block(self.aes_key(), block));
@@ -214,19 +221,29 @@ struct VrfRelation<'a> {
 }
 
 impl Relation for VrfRelation<'_> {
-    type Params = voleith::Em128f;
-    const DST: Dst = PROOF_DST;
+    type Params = voleith::Faest128f;
+    // Only nonempty batches append PROOF_DST in hash_instance().
+    const DST: Option<Dst> = None;
     const QS_DEGREE: usize = QS_DEGREE;
-    // The first 16 witness bytes are the uniform secret AES key.
+    // FAEST v3 uses the AES key as the first 128 CRT label rows.
     const REUSE_CRT_WITNESS: bool = true;
+
+    fn witness_prefix_bytes(&self) -> usize {
+        // FAEST derives the prover seed from K, mu and rho.
+        if self.blocks.is_empty() { AES_KEY_BYTES } else { self.witness_bytes() }
+    }
 
     fn witness_bytes(&self) -> usize {
         witness_bytes_for(self.blocks.len())
     }
 
     fn hash_instance(&self, h: &mut Shake128) {
+        h.update(self.pk.as_bytes());
+        if self.blocks.is_empty() {
+            return;
+        }
         let num_inputs = u32::try_from(self.blocks.len()).expect("VRF batch longer than u32::MAX inputs");
-        h.update(self.pk.as_bytes()).update(&num_inputs.to_le_bytes());
+        h.update(&num_inputs.to_le_bytes());
         for (block, output) in self.blocks.iter().zip(self.outputs) {
             h.update(block).update(output);
         }
@@ -234,10 +251,15 @@ impl Relation for VrfRelation<'_> {
             let len = u32::try_from(input.len()).expect("VRF input longer than u32::MAX bytes");
             h.update(&len.to_le_bytes()).update(input);
         }
+        h.update(&PROOF_DST);
     }
 
     fn constraints<Q: Qs>(&self, q: &mut Q, _chal2: &[u8; voleith::params::QS_CHALLENGE_BYTES]) {
         add_bit_constraints(q, 8 * self.witness_bytes());
+        // FAEST's key-space restriction, in the reference constraint order.
+        let k0 = q.bit_to_val(&q.witness_bit(0));
+        let k1 = q.bit_to_val(&q.witness_bit(1));
+        q.add_constraint(&q.val_mul::<1, 1, 2>(&k0, &k1));
         let (key_bits, round_key_bytes) = add_key_schedule_constraints(q, WIT_OFF_KEY, WIT_OFF_KEY_SCHED);
         add_aes_constraints(
             q,

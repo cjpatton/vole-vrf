@@ -1,11 +1,12 @@
 // Copyright (c) 2026 The vole-vrf Authors
 // SPDX-License-Identifier: BSD-3-Clause
 
+mod interop;
+
 use super::aes::{
     add_aes_constraints, add_key_schedule_constraints, encrypt_reference, encrypt_with_middle_states, expand_key,
 };
 use super::*;
-use vole_mole::voleith::qs::Qs;
 
 fn filled<const N: usize>(start: u8) -> [u8; N] {
     core::array::from_fn(|i| start.wrapping_add(i as u8))
@@ -45,38 +46,36 @@ const FAEST_V3_WITNESS: [u8; 120] = [
     0xed, 0x05, 0x02, 0x96, 0x78, 0x82,
 ];
 
-struct FaestAesRelation {
-    input: [u8; 16],
-    output: [u8; 16],
-}
-
-impl Relation for FaestAesRelation {
-    type Params = voleith::Em128f;
-    const DST: Dst = *b"faes";
-    const QS_DEGREE: usize = QS_DEGREE;
-    const REUSE_CRT_WITNESS: bool = true;
-
-    fn witness_bytes(&self) -> usize {
-        120
-    }
-
-    fn hash_instance(&self, h: &mut Shake128) {
-        h.update(&self.input).update(&self.output);
-    }
-
-    fn constraints<Q: Qs>(&self, q: &mut Q, _chal2: &[u8; voleith::params::QS_CHALLENGE_BYTES]) {
-        crate::add_bit_constraints(q, 8 * 120);
-        let (key_bits, round_key_bytes) = add_key_schedule_constraints(q, 0, 16);
-        add_aes_constraints(q, &key_bits, &round_key_bytes, 56, &self.input, &self.output);
+#[test]
+fn faest_key_space() {
+    let mut bytes = [0xff; SECRET_KEY_BYTES];
+    for i in 0..=255 {
+        bytes[BLOCK_BYTES] = i;
+        assert_eq!(SecretKey::from_bytes(&bytes).is_some(), i & 3 != 3);
     }
 }
 
 #[test]
-fn public_key_matches_faest_v3() {
+fn empty_batch_matches_faest_v3() {
     let mut bytes = [0; SECRET_KEY_BYTES];
-    bytes[..16].copy_from_slice(&FAEST_V3_WITNESS[..16]);
-    bytes[16..].copy_from_slice(&FAEST_V3_PK[..16]);
-    assert_eq!(SecretKey::new(&bytes).public_key().as_bytes(), &FAEST_V3_PK);
+    bytes[..16].copy_from_slice(&FAEST_V3_PK[..16]);
+    bytes[16..].copy_from_slice(&FAEST_V3_WITNESS[..16]);
+    let sk = SecretKey::from_bytes(&bytes).unwrap();
+    let pk = sk.public_key();
+    assert_eq!(pk.as_bytes(), &FAEST_V3_PK);
+
+    // Generated and verified by faest-arch-opt 1d8330979:
+    // faest_sign<v3::faest_128_f>(sig, msg, 0, bytes, rho, 16), rho = 00..0f.
+    let signature = include_bytes!("../testdata/faest-128f-empty.sig");
+    let (outputs, proof) = sk.evaluate_with_seed(&[], &filled(0));
+    assert!(outputs.is_empty());
+    assert_eq!(proof.len(), signature.len());
+    assert_eq!(proof.iter().zip(signature).position(|(a, b)| a != b), None, "first differing byte");
+    assert!(pk.verify(&[], &[], signature));
+    let mut tampered = *signature;
+    tampered[0] ^= 1;
+    assert!(!pk.verify(&[], &[], &tampered));
+    assert!(!pk.verify(&[b""], &[[0; BLOCK_BYTES]], signature));
 }
 
 #[test]
@@ -89,7 +88,7 @@ fn encoded_witness_matches_faest_v3() {
 
 #[test]
 fn aes_constraints_match_faest_v3() {
-    use voleith::{block::Block, qs::Verifier};
+    use super::voleith::{block::Block, qs::Verifier};
 
     // faest-arch-opt 1d8330979, v3::faest_128_s: run key_sched_constraints
     // then enc_constraints_v3 (witness bit offset 448) on a degree-7 verifier
@@ -110,8 +109,9 @@ fn aes_constraints_match_faest_v3() {
 
 #[test]
 fn proof_sizes() {
-    assert_eq!(proof_bytes(1), 5938);
-    assert_eq!(proof_bytes(16), 22258);
+    assert_eq!(proof_bytes(0), 5170);
+    assert_eq!(proof_bytes(1), 6258);
+    assert_eq!(proof_bytes(16), 22578);
 }
 
 #[test]
@@ -147,16 +147,11 @@ fn aes_matches_faest_v3_reference_vector() {
     for (i, state) in states.iter().enumerate() {
         assert_eq!(&state[..], &FAEST_V3_WITNESS[56 + 16 * i..72 + 16 * i], "middle state {i}");
     }
-
-    // The reference witness must satisfy our QuickSilver constraints.
-    let rel = FaestAesRelation { input, output };
-    let proof = voleith::prove(&rel, &FAEST_V3_WITNESS, &[0; PROVE_SEED_BYTES]);
-    assert!(voleith::verify(&rel, &proof));
 }
 
 #[test]
 fn evaluate_and_verify() {
-    let sk = SecretKey::new(&filled(0x42));
+    let sk = SecretKey::from_bytes(&filled(0x42)).unwrap();
     let pk = sk.public_key();
     let input = b"a key transparency label";
     let (out, proof) = evaluate_one(&sk, input, &[7; PROVE_SEED_BYTES]);
@@ -168,13 +163,13 @@ fn evaluate_and_verify() {
     let mut bad_out = out;
     bad_out[0] ^= 1;
     assert_eq!(verify_one(&pk, input, &bad_out, &proof), false);
-    let other = SecretKey::new(&filled(0x43)).public_key();
+    let other = SecretKey::from_bytes(&filled(0x44)).unwrap().public_key();
     assert_eq!(verify_one(&other, input, &out, &proof), false);
 }
 
 #[test]
 fn output_is_deterministic_and_proof_is_randomized() {
-    let sk = SecretKey::new(&filled(0x11));
+    let sk = SecretKey::from_bytes(&filled(0x11)).unwrap();
     let pk = sk.public_key();
     let input = b"input";
     let (out1, proof1) = evaluate_one(&sk, input, &[1; 16]);
@@ -188,7 +183,7 @@ fn output_is_deterministic_and_proof_is_randomized() {
 
 #[test]
 fn different_inputs_have_different_outputs() {
-    let sk = SecretKey::new(&filled(0x22));
+    let sk = SecretKey::from_bytes(&filled(0x22)).unwrap();
     let (a, _) = evaluate_one(&sk, b"a", &[1; 16]);
     let (b, _) = evaluate_one(&sk, b"b", &[1; 16]);
     assert_ne!(a, b);
@@ -199,7 +194,7 @@ fn different_inputs_have_different_outputs() {
 /// domain separation and never XORs a public-key value into the AES input.
 #[test]
 fn known_input_attack_does_not_apply() {
-    let sk = SecretKey::new(&filled(0x33));
+    let sk = SecretKey::from_bytes(&filled(0x34)).unwrap();
     let pk = sk.public_key();
     let attack_input: Vec<u8> = pk.plaintext().iter().zip(pk.ciphertext()).map(|(a, b)| a ^ b).collect();
     let (out, proof) = evaluate_one(&sk, &attack_input, &[5; 16]);
@@ -209,7 +204,7 @@ fn known_input_attack_does_not_apply() {
 
 #[test]
 fn rejects_tampered_proof() {
-    let sk = SecretKey::new(&filled(0x55));
+    let sk = SecretKey::from_bytes(&filled(0x55)).unwrap();
     let pk = sk.public_key();
     let (out, proof) = evaluate_one(&sk, b"input", &[9; 16]);
     for off in [0, proof_bytes(1) / 2, proof_bytes(1) - 1] {
@@ -226,7 +221,7 @@ fn random_key_and_rng() {
     let pk = sk.public_key();
     let inputs: [&[u8]; 1] = [b"input"];
     let (outputs, proof) = sk.evaluate(&inputs, &mut rng);
-    assert_eq!(SecretKey::new(sk.to_bytes()).public_key(), pk);
+    assert_eq!(SecretKey::from_bytes(sk.to_bytes()).unwrap().public_key(), pk);
     assert!(PublicKey::new(pk.as_bytes()).verify(&inputs, &outputs, &proof));
     for offset in [0, BLOCK_BYTES] {
         let mut bytes = *pk.as_bytes();
@@ -237,7 +232,7 @@ fn random_key_and_rng() {
 
 #[test]
 fn zero_key_is_supported() {
-    let sk = SecretKey::new(&[0; SECRET_KEY_BYTES]);
+    let sk = SecretKey::from_bytes(&[0; SECRET_KEY_BYTES]).unwrap();
     let pk = sk.public_key();
     let (out, proof) = evaluate_one(&sk, b"input", &[1; PROVE_SEED_BYTES]);
     assert_eq!(verify_one(&pk, b"input", &out, &proof), true);
@@ -245,7 +240,7 @@ fn zero_key_is_supported() {
 
 #[test]
 fn batch_matches_individual_evaluations() {
-    let sk = SecretKey::new(&filled(0x77));
+    let sk = SecretKey::from_bytes(&filled(0x78)).unwrap();
     let pk = sk.public_key();
     let inputs: [&[u8]; 4] = [b"label 0", b"label 1", b"label 2", b"label 3"];
     let (outputs, proof) = sk.evaluate_with_seed(&inputs, &[3; PROVE_SEED_BYTES]);
@@ -270,7 +265,7 @@ fn batch_matches_individual_evaluations() {
 
 #[test]
 fn batch_rejects_tampered_proof() {
-    let sk = SecretKey::new(&filled(0x88));
+    let sk = SecretKey::from_bytes(&filled(0x88)).unwrap();
     let pk = sk.public_key();
     let inputs: [&[u8]; 2] = [b"a", b"b"];
     let (outputs, proof) = sk.evaluate_with_seed(&inputs, &[8; PROVE_SEED_BYTES]);
@@ -284,7 +279,7 @@ fn batch_rejects_tampered_proof() {
 
 #[test]
 fn single_input_batch() {
-    let sk = SecretKey::new(&filled(0x99));
+    let sk = SecretKey::from_bytes(&filled(0x99)).unwrap();
     let pk = sk.public_key();
     let input: &[u8] = b"input";
     let (outputs, proof) = sk.evaluate_with_seed(&[input], &[6; PROVE_SEED_BYTES]);

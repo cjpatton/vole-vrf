@@ -9,12 +9,14 @@ license = "BSD-3-Clause"
 [dependencies]
 aes = "0.9.4"
 rand = "0.10"
-# TODO(cjpatton) Point to the first release. This points to an unmerged branch that puts voleith in
-# the public API.
-vole-mole = { git = "https://github.com/Moderation-of-unLinkable-Endorsements/vole-mole-rs", rev = "13f2cd2e30e785898d90a94ea39fb912f3b79673" }
+# TODO(cjpatton) Point to a release of vole-mole. For now we point to cjpatton/faest-128f, which
+# adds some features we need, including exposing voleith in the public API and adding features for
+# compatibility with FAEST 128f.
+vole-mole = { git = "https://github.com/Moderation-of-unLinkable-Endorsements/vole-mole-rs", rev = "b76350079942b66b4bbba976305fe51236b50e5b" }
 
 [dev-dependencies]
 criterion = { version = "0.7", default-features = false }
+voleith = "0.5"
 
 [[bench]]
 name = "vrf"

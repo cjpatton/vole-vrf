@@ -13,7 +13,7 @@ fn filled<const N: usize>(start: u8) -> [u8; N] {
 }
 
 fn bench_vrf(c: &mut Criterion) {
-    let sk = vrf::SecretKey::new(&filled(0x60));
+    let sk = vrf::SecretKey::from_bytes(&filled(0x60)).unwrap();
     let pk = sk.public_key();
     let mut rng = rand::rng();
 

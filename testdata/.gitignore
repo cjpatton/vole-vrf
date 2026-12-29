@@ -1,0 +1,6 @@
+# Local builds of the reference generator
+/.cache/
+/build/
+/sign-empty
+/sign-empty.o
+/sign-empty.dSYM/
