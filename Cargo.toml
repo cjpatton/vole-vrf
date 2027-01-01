@@ -3,11 +3,14 @@ name = "vole-vrf"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "A prototype post-quantum VRF from AES-128 and VOLE-in-the-Head"
+description = "A prototype post-quantum VRF from Rijndael and VOLE-in-the-Head"
 license = "BSD-3-Clause"
 
+[features]
+default = ["rijndael256"]
+rijndael256 = []
+
 [dependencies]
-aes = "0.9.4"
 rand = "0.10"
 # TODO(cjpatton) Point to a release of vole-mole. For now we point to cjpatton/faest-128f, which
 # adds some features we need, including exposing voleith in the public API and adding features for
@@ -15,6 +18,7 @@ rand = "0.10"
 vole-mole = { git = "https://github.com/Moderation-of-unLinkable-Endorsements/vole-mole-rs", rev = "b76350079942b66b4bbba976305fe51236b50e5b" }
 
 [dev-dependencies]
+aes = "0.9.4"
 criterion = { version = "0.7", default-features = false }
 voleith = "0.5"
 

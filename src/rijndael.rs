@@ -1,17 +1,30 @@
 // Copyright (c) 2026 The vole-vrf Authors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! AES-128 and its QuickSilver arithmetization, following FAEST v3.
-//!
-//! The key schedule uses the witness layout of FAEST: the AES key followed by the first word of
-//! each of the ten expanded round keys. The remaining round-key words are linear combinations, and
-//! the S-box relations for the ten witness words are checked with inverse constraints.
+//! Rijndael with a 128-bit key and FAEST-style QuickSilver constraints.
 
+use super::{BLOCK_BYTES, KEY_BYTES};
 use vole_mole::voleith::block::Block;
 use vole_mole::voleith::gf128::embed8;
 use vole_mole::voleith::qs::Qs;
 
-const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+const COLUMNS: usize = BLOCK_BYTES / 4;
+const ROUNDS: usize = COLUMNS + 6;
+const MIDDLES: usize = ROUNDS / 2 - 1;
+pub(super) const MIDDLE_STATES_BYTES: usize = MIDDLES * BLOCK_BYTES;
+const EXPANDED_BYTES: usize = (ROUNDS + 1) * BLOCK_BYTES;
+// Nk = 4 even for the wide block: every fourth word after K uses SubWord.
+const SUB_WORDS: usize = EXPANDED_BYTES / KEY_BYTES - 1;
+pub(super) const KEY_SCHED_WITNESS_BYTES: usize = SUB_WORDS * 4;
+const RCON: [u8; SUB_WORDS] = {
+    let mut rc = [1; SUB_WORDS];
+    let mut i = 1;
+    while i < SUB_WORDS {
+        rc[i] = xtime(rc[i - 1]);
+        i += 1;
+    }
+    rc
+};
 
 /// Coefficients of FAEST's degree-7 AES S-box polynomial in the Frobenius conjugates of x.
 const ZETA: [u8; 9] = [0x05, 0x09, 0xf9, 0x25, 0xf4, 0x01, 0xb5, 0x8f, 0x63];
@@ -66,50 +79,35 @@ const SBOX: [u8; 256] = {
     t
 };
 
-pub(super) fn expand_key(key: &[u8; 16]) -> [[u8; 16]; 10] {
-    let mut w = [[0u8; 4]; 44];
-    for i in 0..4 {
-        w[i].copy_from_slice(&key[4 * i..4 * i + 4]);
-    }
-    for i in 4..44 {
-        let mut temp = w[i - 1];
-        if i % 4 == 0 {
-            temp = [temp[1], temp[2], temp[3], temp[0]];
-            for b in &mut temp {
-                *b = SBOX[*b as usize];
-            }
-            temp[0] ^= RCON[i / 4 - 1];
+pub(super) fn expand_key(key: &[u8; KEY_BYTES]) -> [u8; EXPANDED_BYTES] {
+    let mut keys = [0; EXPANDED_BYTES];
+    keys[..KEY_BYTES].copy_from_slice(key);
+    for i in (KEY_BYTES..EXPANDED_BYTES).step_by(4) {
+        let mut temp: [u8; 4] = keys[i - 4..i].try_into().unwrap();
+        if i % KEY_BYTES == 0 {
+            temp.rotate_left(1);
+            temp = temp.map(|b| SBOX[b as usize]);
+            temp[0] ^= RCON[i / KEY_BYTES - 1];
         }
         for j in 0..4 {
-            w[i][j] = w[i - 4][j] ^ temp[j];
+            keys[i + j] = keys[i + j - KEY_BYTES] ^ temp[j];
         }
     }
-    let mut rks = [[0u8; 16]; 10];
-    for (r, rk) in rks.iter_mut().enumerate() {
-        for j in 0..4 {
-            rk[4 * j..4 * j + 4].copy_from_slice(&w[4 * (r + 1) + j]);
-        }
-    }
-    rks
+    keys
 }
 
-fn shift_rows_byte(s: &[u8; 16]) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    for c in 0..4 {
-        for r in 0..4 {
-            out[4 * c + r] = s[4 * ((c + r) % 4) + r];
-        }
-    }
-    out
+fn shift_index(col: usize, row: usize) -> usize {
+    let shifts = if COLUMNS == 8 { [0, 1, 3, 4] } else { [0, 1, 2, 3] };
+    4 * ((col + shifts[row]) % COLUMNS) + row
 }
 
-fn xtime(x: u8) -> u8 {
+const fn xtime(x: u8) -> u8 {
     (x << 1) ^ if x & 0x80 != 0 { 0x1b } else { 0 }
 }
 
-fn mix_columns_byte(s: &[u8; 16]) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    for c in 0..4 {
+fn mix_columns_byte(s: &[u8; BLOCK_BYTES]) -> [u8; BLOCK_BYTES] {
+    let mut out = [0u8; BLOCK_BYTES];
+    for c in 0..COLUMNS {
         let a = [s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]];
         out[4 * c] = xtime(a[0]) ^ (xtime(a[1]) ^ a[1]) ^ a[2] ^ a[3];
         out[4 * c + 1] = a[0] ^ xtime(a[1]) ^ (xtime(a[2]) ^ a[2]) ^ a[3];
@@ -119,52 +117,27 @@ fn mix_columns_byte(s: &[u8; 16]) -> [u8; 16] {
     out
 }
 
-/// Encrypt `block` with the expanded round keys, returning the states after SubBytes+ShiftRows of
-/// rounds 2, 4, 6, and 8 (the FAEST v3 witness) and the ciphertext.
+/// Commit the state after SubBytes+ShiftRows of every even non-final round.
 pub(super) fn encrypt_with_middle_states(
-    key: &[u8; 16],
-    block: &[u8; 16],
-    rks: &[[u8; 16]; 10],
-) -> ([[u8; 16]; 4], [u8; 16]) {
-    let mut state = [0u8; 16];
-    for i in 0..16 {
-        state[i] = block[i] ^ key[i];
-    }
-    let mut middles = [[0u8; 16]; 4];
-    let mut next_middle = 0;
-    for (round, rk) in rks.iter().enumerate() {
-        for b in &mut state {
-            *b = SBOX[*b as usize];
-        }
-        state = shift_rows_byte(&state);
-        if round % 2 == 1 && round < 9 {
-            middles[next_middle] = state;
-            next_middle += 1;
-        }
-        if round < 9 {
+    keys: &[u8; EXPANDED_BYTES],
+    block: &[u8; BLOCK_BYTES],
+) -> ([[u8; BLOCK_BYTES]; MIDDLES], [u8; BLOCK_BYTES]) {
+    let mut state = core::array::from_fn(|i| block[i] ^ keys[i]);
+    let mut middles = [[0; BLOCK_BYTES]; MIDDLES];
+    for round in 1..=ROUNDS {
+        state = shift_rows_bytes(&state.map(|b| SBOX[b as usize]));
+        if round < ROUNDS {
+            if round % 2 == 0 {
+                middles[round / 2 - 1] = state;
+            }
             state = mix_columns_byte(&state);
         }
-        for i in 0..16 {
-            state[i] ^= rk[i];
+        for i in 0..BLOCK_BYTES {
+            state[i] ^= keys[round * BLOCK_BYTES + i];
         }
     }
-    debug_assert_eq!(next_middle, 4);
     (middles, state)
 }
-
-/// Encrypt a single block with the `aes` crate, used to cross-check the reference round functions.
-#[cfg(test)]
-pub(super) fn encrypt_reference(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
-    use ::aes::Aes128;
-    use ::aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
-    let cipher = Aes128::new(&Array::from(*key));
-    let mut b = Array::from(*block);
-    cipher.encrypt_block(&mut b);
-    b.0
-}
-
-/// The state after SubBytes+ShiftRows of rounds 2, 4, 6, and 8 is committed in the witness.
-pub(super) const MIDDLE_STATES_BYTES: usize = 4 * 16;
 
 fn square_8_bits<Q: Qs>(q: &Q, x: &[Q::Bit<1>; 8]) -> [Q::Bit<1>; 8] {
     let mut y = [q.bit_const::<1>(false); 8];
@@ -228,17 +201,17 @@ fn inverse_map<Q: Qs>(q: &Q, x: &[Q::Bit<1>; 8]) -> Q::Val<7> {
     q.val_mul::<6, 1, 7>(&p6, &c[7])
 }
 
-fn shift_rows_bytes<T: Copy>(s: &[T; 16]) -> [T; 16] {
+fn shift_rows_bytes<T: Copy>(s: &[T; BLOCK_BYTES]) -> [T; BLOCK_BYTES] {
     core::array::from_fn(|i| {
         let (c, r) = (i / 4, i % 4);
-        s[4 * ((c + r) % 4) + r]
+        s[shift_index(c, r)]
     })
 }
 
-fn mix_columns_add_round_key<Q: Qs>(q: &Q, state: &mut [Q::Val<7>; 16], rk: &[Q::Val<1>]) {
+fn mix_columns_add_round_key<Q: Qs>(q: &Q, state: &mut [Q::Val<7>; BLOCK_BYTES], rk: &[Q::Val<1>]) {
     let c_two = embed8(2);
     let c_three = embed8(3);
-    for col in 0..4 {
+    for col in 0..COLUMNS {
         let a: [Q::Val<7>; 4] = core::array::from_fn(|row| state[4 * col + row]);
         for row in 0..4 {
             let t2 = q.val_scale(c_two, &a[row]);
@@ -265,14 +238,16 @@ fn bitwise_xtime<Q: Qs>(q: &Q, a: &[Q::Bit<1>; 8]) -> [Q::Bit<1>; 8] {
     b
 }
 
-fn bitwise_inverse_shift_rows_and_sbox_affine<Q: Qs>(q: &Q, inp: &[[Q::Bit<1>; 8]; 16]) -> [[Q::Bit<1>; 8]; 16] {
+fn bitwise_inverse_shift_rows_and_sbox_affine<Q: Qs>(
+    q: &Q,
+    inp: &[[Q::Bit<1>; 8]; BLOCK_BYTES],
+) -> [[Q::Bit<1>; 8]; BLOCK_BYTES] {
     let zero = q.bit_const::<1>(false);
-    let mut out = [[zero; 8]; 16];
-    for col in 0..4 {
+    let mut out = [[zero; 8]; BLOCK_BYTES];
+    for col in 0..COLUMNS {
         for row in 0..4 {
             let in_index = 4 * col + row;
-            // shift_rows_perm(row, col) = 4 * ((col + row) % 4) + row.
-            let out_index = 4 * ((col + row) % 4) + row;
+            let out_index = shift_index(col, row);
             let x = &inp[in_index];
             for bit in 0..8 {
                 let mut b = q.bit_add(&x[(bit + 7) % 8], &x[(bit + 5) % 8]);
@@ -287,8 +262,8 @@ fn bitwise_inverse_shift_rows_and_sbox_affine<Q: Qs>(q: &Q, inp: &[[Q::Bit<1>; 8
     out
 }
 
-fn bitwise_mix_columns_add_round_key<Q: Qs>(q: &Q, state: &mut [[Q::Bit<1>; 8]; 16], rk: &[[Q::Bit<1>; 8]]) {
-    for col in 0..4 {
+fn bitwise_mix_columns_add_round_key<Q: Qs>(q: &Q, state: &mut [[Q::Bit<1>; 8]; BLOCK_BYTES], rk: &[[Q::Bit<1>; 8]]) {
+    for col in 0..COLUMNS {
         let a: [[Q::Bit<1>; 8]; 4] = core::array::from_fn(|row| state[4 * col + row]);
         let b: [[Q::Bit<1>; 8]; 4] = core::array::from_fn(|row| bitwise_xtime(q, &a[row]));
         for bit in 0..8 {
@@ -335,58 +310,31 @@ fn xor_byte_bits<Q: Qs>(q: &Q, a: &[Q::Bit<1>; 8], b: &[Q::Bit<1>; 8]) -> [Q::Bi
     core::array::from_fn(|j| q.bit_add(&a[j], &b[j]))
 }
 
-/// Constrain the FAEST v3 AES-128 key schedule and return all 11 round keys in bit and GF(256)
-/// form.
+/// Reconstruct round keys and check the nonlinear words supplied in the witness.
 pub(super) fn add_key_schedule_constraints<Q: Qs>(
     q: &mut Q,
     key_off: usize,
     sched_off: usize,
 ) -> (Vec<[Q::Bit<1>; 8]>, Vec<Q::Val<1>>) {
-    let mut words: Vec<[Q::Bit<1>; 32]> = Vec::with_capacity(44);
-    for word_index in 0..4 {
-        let mut word = [q.bit_const::<1>(false); 32];
-        for b in 0..4 {
-            let byte = witness_byte_bits(q, key_off + 4 * word_index + b);
-            for bit in 0..8 {
-                word[8 * b + bit] = byte[bit];
-            }
-        }
-        words.push(word);
-    }
-    for word_index in 4..44 {
-        let mut word = [q.bit_const::<1>(false); 32];
-        if word_index % 4 == 0 {
-            let byte_off = sched_off + (word_index / 4 - 1) * 4;
-            for b in 0..4 {
-                let byte = witness_byte_bits(q, byte_off + b);
-                for bit in 0..8 {
-                    word[8 * b + bit] = byte[bit];
-                }
-            }
+    let mut key_bits = Vec::with_capacity(EXPANDED_BYTES);
+    for i in 0..EXPANDED_BYTES {
+        let bits = if i < KEY_BYTES {
+            witness_byte_bits(q, key_off + i)
+        } else if i % KEY_BYTES < 4 {
+            witness_byte_bits(q, sched_off + (i / KEY_BYTES - 1) * 4 + i % 4)
         } else {
-            for bit in 0..32 {
-                word[bit] = q.bit_add(&words[word_index - 4][bit], &words[word_index - 1][bit]);
-            }
-        }
-        words.push(word);
-    }
-
-    let mut key_bits: Vec<[Q::Bit<1>; 8]> = Vec::with_capacity(11 * 16);
-    for round in 0..11 {
-        for byte in 0..16 {
-            let word_index = round * 4 + byte / 4;
-            let b = byte % 4;
-            key_bits.push(core::array::from_fn(|bit| words[word_index][8 * b + bit]));
-        }
+            xor_byte_bits(q, &key_bits[i - KEY_BYTES], &key_bits[i - 4])
+        };
+        key_bits.push(bits);
     }
     let key_bytes: Vec<Q::Val<1>> = key_bits.iter().map(|bits| q.combine8::<1>(bits)).collect();
 
-    // Recover the inverse-affine S-box outputs from the ten witness words and check the key
+    // Recover the inverse-affine S-box outputs from the witness words and check the key
     // schedule inversion relations.
-    let mut inv_bits: Vec<[Q::Bit<1>; 8]> = Vec::with_capacity(40);
-    for sbox_j in 0..40 {
+    let mut inv_bits: Vec<[Q::Bit<1>; 8]> = Vec::with_capacity(KEY_SCHED_WITNESS_BYTES);
+    for sbox_j in 0..KEY_SCHED_WITNESS_BYTES {
         let wit = witness_byte_bits(q, sched_off + sbox_j);
-        let rk_byte = &key_bits[(sbox_j / 4) * 16 + (sbox_j % 4)];
+        let rk_byte = &key_bits[(sbox_j / 4) * KEY_BYTES + (sbox_j % 4)];
         let mut sbox_out: [Q::Bit<1>; 8] = core::array::from_fn(|bit| q.bit_add(&wit[bit], &rk_byte[bit]));
         if sbox_j % 4 == 0 {
             let rcon = RCON[sbox_j / 4];
@@ -416,8 +364,8 @@ pub(super) fn add_key_schedule_constraints<Q: Qs>(
         inv[2] = q.bit_add_one(&inv[2]);
         inv_bits.push(inv);
     }
-    for word_j in 0..10 {
-        let i_wd = 12 + 16 * word_j;
+    for word_j in 0..SUB_WORDS {
+        let i_wd = KEY_BYTES * (word_j + 1) - 4;
         for row in 0..4 {
             let index = i_wd + (row + 1) % 4;
             let y_bits = &inv_bits[4 * word_j + row];
@@ -437,46 +385,50 @@ pub(super) fn add_key_schedule_constraints<Q: Qs>(
     (key_bits, key_bytes)
 }
 
-/// Constrain AES-128 encryption of `plaintext` to `ciphertext` using FAEST v3's meet-in-the-middle
-/// circuit. `witness_off` is the byte offset of the four committed middle states.
-pub(super) fn add_aes_constraints<Q: Qs>(
+/// Constrain Rijndael encryption of `plaintext` to `ciphertext` using FAEST v3's meet-in-the-middle
+/// circuit. `witness_off` is the byte offset of the committed middle states.
+pub(super) fn add_encryption_constraints<Q: Qs>(
     q: &mut Q,
     key_bits: &[[Q::Bit<1>; 8]],
     round_key_bytes: &[Q::Val<1>],
     witness_off: usize,
-    plaintext: &[u8; 16],
-    ciphertext: &[u8; 16],
+    plaintext: &[u8; BLOCK_BYTES],
+    ciphertext: &[u8; BLOCK_BYTES],
 ) {
-    let mut state: [[Q::Bit<1>; 8]; 16] = core::array::from_fn(|i| {
+    let mut state: [[Q::Bit<1>; 8]; BLOCK_BYTES] = core::array::from_fn(|i| {
         let p = const_byte_bits(q, plaintext[i]);
         xor_byte_bits(q, &p, &key_bits[i])
     });
 
-    for r in 0..5 {
+    for r in 0..ROUNDS / 2 {
         // Forward round 2r + 1.
-        let mut fwd: [Q::Val<7>; 16] = core::array::from_fn(|i| forward_sbox(q, &state[i]));
+        let mut fwd: [Q::Val<7>; BLOCK_BYTES] = core::array::from_fn(|i| forward_sbox(q, &state[i]));
         fwd = shift_rows_bytes(&fwd);
-        mix_columns_add_round_key(q, &mut fwd, &round_key_bytes[(2 * r + 1) * 16..(2 * r + 2) * 16]);
+        mix_columns_add_round_key(q, &mut fwd, &round_key_bytes[(2 * r + 1) * BLOCK_BYTES..(2 * r + 2) * BLOCK_BYTES]);
 
         // Backward side: the committed middle state after SubBytes+ShiftRows of round 2r + 2,
         // or the final-round state recovered from the ciphertext on the last iteration.
-        if r == 4 {
+        if r == MIDDLES {
             state = core::array::from_fn(|i| {
                 let c = const_byte_bits(q, ciphertext[i]);
-                xor_byte_bits(q, &c, &key_bits[10 * 16 + i])
+                xor_byte_bits(q, &c, &key_bits[ROUNDS * BLOCK_BYTES + i])
             });
         } else {
-            state = core::array::from_fn(|i| witness_byte_bits(q, witness_off + r * 16 + i));
+            state = core::array::from_fn(|i| witness_byte_bits(q, witness_off + r * BLOCK_BYTES + i));
         }
 
         let inv_affine = bitwise_inverse_shift_rows_and_sbox_affine(q, &state);
-        let bwd: [Q::Val<7>; 16] = core::array::from_fn(|i| inverse_map(q, &inv_affine[i]));
-        for i in 0..16 {
+        let bwd: [Q::Val<7>; BLOCK_BYTES] = core::array::from_fn(|i| inverse_map(q, &inv_affine[i]));
+        for i in 0..BLOCK_BYTES {
             q.add_constraint::<7>(&q.val_add(&fwd[i], &bwd[i]));
         }
 
-        if r != 4 {
-            bitwise_mix_columns_add_round_key(q, &mut state, &key_bits[(2 * r + 2) * 16..(2 * r + 3) * 16]);
+        if r != MIDDLES {
+            bitwise_mix_columns_add_round_key(
+                q,
+                &mut state,
+                &key_bits[(2 * r + 2) * BLOCK_BYTES..(2 * r + 3) * BLOCK_BYTES],
+            );
         }
     }
 }

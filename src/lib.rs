@@ -3,13 +3,13 @@
 
 //! A VRF ("Verifiable Random Function") inspired by [FAEST].
 //!
-//! Each evaluator samples an AES-128 key `K` and an independent random block `X`, then publishes
-//! `(X, AES(K, X))`. For each input, the evaluator computes `AES(K, H(input))`. A single proof
+//! Each evaluator samples a 128-bit Rijndael key `K` and an independent random block `X`, then publishes
+//! `(X, Rijndael(K, X))`. For each input, the evaluator computes `Rijndael(K, H(input))`. A single proof
 //! shows knowledge of the same `K` for the public key and every input/output pair in a batch.
 //!
 //! [FAEST]: https://faest.info
 
-mod aes;
+mod rijndael;
 #[cfg(test)]
 mod tests;
 
@@ -19,8 +19,9 @@ use voleith::hash::Shake128;
 use voleith::qs::Qs;
 use voleith::{PROVE_SEED_BYTES, Relation};
 
-use aes::{
-    MIDDLE_STATES_BYTES, add_aes_constraints, add_key_schedule_constraints, encrypt_with_middle_states, expand_key,
+use rijndael::{
+    KEY_SCHED_WITNESS_BYTES, MIDDLE_STATES_BYTES, add_encryption_constraints, add_key_schedule_constraints,
+    encrypt_with_middle_states, expand_key,
 };
 
 // Domain separation tags follow [vole-mole]'s convention: a randomly chosen, fixed
@@ -29,7 +30,7 @@ use aes::{
 // [vole-mole]: <https://github.com/Moderation-of-unLinkable-Endorsements/vole-mole-rs>
 type Dst = [u8; 4];
 const ALGORITHM_ID: [u8; 2] = 0x59fb_u16.to_le_bytes();
-const VERSION: u8 = 0;
+const VERSION: u8 = cfg!(feature = "rijndael256") as u8;
 const PROOF_DST: Dst = [ALGORITHM_ID[0], ALGORITHM_ID[1], VERSION, 0x01];
 const EVAL_DST: Dst = [ALGORITHM_ID[0], ALGORITHM_ID[1], VERSION, 0x02];
 
@@ -65,15 +66,14 @@ fn add_bit_constraints<Q: Qs>(q: &mut Q, n: usize) {
     }
 }
 
-const AES_KEY_BYTES: usize = 16;
-pub const BLOCK_BYTES: usize = 16;
-pub const SECRET_KEY_BYTES: usize = AES_KEY_BYTES + BLOCK_BYTES;
+const KEY_BYTES: usize = 16;
+pub const BLOCK_BYTES: usize = if cfg!(feature = "rijndael256") { 32 } else { 16 };
+pub const SECRET_KEY_BYTES: usize = KEY_BYTES + BLOCK_BYTES;
 pub const PUBLIC_KEY_BYTES: usize = 2 * BLOCK_BYTES;
 
 // Witness layout: K || key-schedule words || middle states (key commitment) || middle states (input 0) || ...
 const WIT_OFF_KEY: usize = 0;
-const WIT_OFF_KEY_SCHED: usize = WIT_OFF_KEY + AES_KEY_BYTES;
-const KEY_SCHED_WITNESS_BYTES: usize = 10 * 4;
+const WIT_OFF_KEY_SCHED: usize = WIT_OFF_KEY + KEY_BYTES;
 const WIT_OFF_BLOCKS: usize = WIT_OFF_KEY_SCHED + KEY_SCHED_WITNESS_BYTES;
 
 const QS_DEGREE: usize = 7;
@@ -91,7 +91,7 @@ pub fn proof_bytes(num_inputs: usize) -> usize {
     voleith::layout::<VrfRelation<'static>>(witness_bytes_for(num_inputs)).proof_bytes
 }
 
-/// FAEST v3-128f secret key, encoded as `X || K`.
+/// VRF secret key, encoded as `X || K`.
 #[derive(Clone)]
 pub struct SecretKey([u8; SECRET_KEY_BYTES]);
 
@@ -102,7 +102,7 @@ impl core::fmt::Debug for SecretKey {
 }
 
 impl SecretKey {
-    /// Decode a FAEST key. The two low bits of the first AES key byte cannot both be set.
+    /// Decode a VRF key. The two low bits of the first Rijndael key byte cannot both be set.
     pub fn from_bytes(bytes: &[u8; SECRET_KEY_BYTES]) -> Option<Self> {
         (bytes[BLOCK_BYTES] & 3 != 3).then_some(Self(*bytes))
     }
@@ -123,7 +123,7 @@ impl SecretKey {
         &self.0
     }
 
-    fn aes_key(&self) -> &[u8; AES_KEY_BYTES] {
+    fn cipher_key(&self) -> &[u8; KEY_BYTES] {
         self.0.last_chunk().unwrap()
     }
 
@@ -131,13 +131,13 @@ impl SecretKey {
         let block = self.0.first_chunk().unwrap();
         let mut bytes = [0; PUBLIC_KEY_BYTES];
         bytes[..BLOCK_BYTES].copy_from_slice(block);
-        bytes[BLOCK_BYTES..].copy_from_slice(&encrypt_block(self.aes_key(), block));
+        bytes[BLOCK_BYTES..].copy_from_slice(&encrypt_with_middle_states(&expand_key(self.cipher_key()), block).1);
         PublicKey(bytes)
     }
 
     /// Evaluate the VRF at a batch of inputs with one randomized proof.
     ///
-    /// The AES key schedule is shared across all inputs. Returns the outputs in the same order as
+    /// The Rijndael key schedule is shared across all inputs. Returns the outputs in the same order as
     /// `inputs`, and a proof of length [`proof_bytes`]`(inputs.len())`. Additional authenticated
     /// data (`aad`) is bound to the proof but does not affect the outputs.
     pub fn evaluate(
@@ -158,17 +158,15 @@ impl SecretKey {
         aad: &[u8],
         rho: &[u8; PROVE_SEED_BYTES],
     ) -> (Vec<[u8; BLOCK_BYTES]>, Vec<u8>) {
-        let pk = self.public_key();
-        let blocks: Vec<[u8; BLOCK_BYTES]> = inputs.iter().map(|input| eval_block(input)).collect();
-        let outputs: Vec<[u8; BLOCK_BYTES]> = blocks.iter().map(|block| encrypt_block(self.aes_key(), block)).collect();
-        let w = encode_witness(self.aes_key(), &pk, &blocks, &outputs);
+        let blocks: Vec<_> = inputs.iter().map(|input| eval_block(input)).collect();
+        let (pk, outputs, w) = self.encode_witness(&blocks);
         let rel = VrfRelation { pk, blocks: &blocks, inputs, aad, outputs: &outputs };
         let proof = voleith::prove(&rel, &w, rho);
         (outputs, proof)
     }
 }
 
-/// The VRF public key, encoded as `X || AES(K, X)`.
+/// The VRF public key, encoded as `X || Rijndael(K, X)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublicKey([u8; PUBLIC_KEY_BYTES]);
 
@@ -204,21 +202,11 @@ impl PublicKey {
     }
 }
 
-/// The AES evaluation input `x = H_eval(input)`.
+/// The Rijndael evaluation input `x = H_eval(input)`.
 fn eval_block(input: &[u8]) -> [u8; BLOCK_BYTES] {
     let mut h = Hash::new(&EVAL_DST);
     h.update_var(input);
     h.finalize()
-}
-
-/// AES-128 encryption of one block.
-fn encrypt_block(key: &[u8; AES_KEY_BYTES], block: &[u8; BLOCK_BYTES]) -> [u8; BLOCK_BYTES] {
-    use ::aes::Aes128;
-    use ::aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
-    let cipher = Aes128::new(&Array::from(*key));
-    let mut b = Array::from(*block);
-    cipher.encrypt_block(&mut b);
-    b.0
 }
 
 struct VrfRelation<'a> {
@@ -231,15 +219,15 @@ struct VrfRelation<'a> {
 
 impl Relation for VrfRelation<'_> {
     type Params = voleith::Faest128f;
-    // Only nonempty batches append PROOF_DST in hash_instance().
+    // hash_instance appends PROOF_DST except in FAEST compatibility mode.
     const DST: Option<Dst> = None;
     const QS_DEGREE: usize = QS_DEGREE;
-    // FAEST v3 uses the AES key as the first 128 CRT label rows.
+    // FAEST v3 uses the Rijndael key as the first 128 CRT label rows.
     const REUSE_CRT_WITNESS: bool = true;
 
     fn witness_prefix_bytes(&self) -> usize {
         // FAEST derives the prover seed from K, mu and rho.
-        if self.blocks.is_empty() { AES_KEY_BYTES } else { self.witness_bytes() }
+        if self.blocks.is_empty() { KEY_BYTES } else { self.witness_bytes() }
     }
 
     fn witness_bytes(&self) -> usize {
@@ -248,7 +236,7 @@ impl Relation for VrfRelation<'_> {
 
     fn hash_instance(&self, h: &mut Shake128) {
         h.update(self.pk.as_bytes());
-        if self.blocks.is_empty() {
+        if !cfg!(feature = "rijndael256") && self.blocks.is_empty() {
             // FAEST hashes the public key followed by the unframed message.
             h.update(self.aad);
             return;
@@ -273,7 +261,7 @@ impl Relation for VrfRelation<'_> {
         let k1 = q.bit_to_val(&q.witness_bit(1));
         q.add_constraint(&q.val_mul::<1, 1, 2>(&k0, &k1));
         let (key_bits, round_key_bytes) = add_key_schedule_constraints(q, WIT_OFF_KEY, WIT_OFF_KEY_SCHED);
-        add_aes_constraints(
+        add_encryption_constraints(
             q,
             &key_bits,
             &round_key_bytes,
@@ -283,39 +271,30 @@ impl Relation for VrfRelation<'_> {
         );
         for (i, (block, output)) in self.blocks.iter().zip(self.outputs).enumerate() {
             // The key commitment uses block witness offset 0; input `i` uses offset `i + 1`.
-            add_aes_constraints(q, &key_bits, &round_key_bytes, block_witness_offset(i + 1), block, output);
+            add_encryption_constraints(q, &key_bits, &round_key_bytes, block_witness_offset(i + 1), block, output);
         }
     }
 }
 
-fn encode_witness(
-    key: &[u8; AES_KEY_BYTES],
-    pk: &PublicKey,
-    blocks: &[[u8; BLOCK_BYTES]],
-    outputs: &[[u8; BLOCK_BYTES]],
-) -> Vec<u8> {
-    let mut w = vec![0u8; witness_bytes_for(blocks.len())];
-    w[WIT_OFF_KEY..WIT_OFF_KEY + AES_KEY_BYTES].copy_from_slice(key);
-    let rks = expand_key(key);
-    // The key-schedule witness holds the first word of each expanded round key.
-    for (r, rk) in rks.iter().enumerate() {
-        w[WIT_OFF_KEY_SCHED + 4 * r..WIT_OFF_KEY_SCHED + 4 * (r + 1)].copy_from_slice(&rk[..4]);
-    }
-
-    let (pk_states, pk_ct) = encrypt_with_middle_states(key, pk.plaintext(), &rks);
-    assert_eq!(&pk_ct, pk.ciphertext(), "internal error: public key mismatch");
-    let off = block_witness_offset(0);
-    for (r, state) in pk_states.iter().enumerate() {
-        w[off + r * BLOCK_BYTES..off + (r + 1) * BLOCK_BYTES].copy_from_slice(state);
-    }
-
-    for (i, (block, output)) in blocks.iter().zip(outputs).enumerate() {
-        let (states, ct) = encrypt_with_middle_states(key, block, &rks);
-        assert_eq!(&ct[..], &output[..], "internal error: output mismatch");
-        let off = block_witness_offset(i + 1);
-        for (r, state) in states.iter().enumerate() {
-            w[off + r * BLOCK_BYTES..off + (r + 1) * BLOCK_BYTES].copy_from_slice(state);
+impl SecretKey {
+    fn encode_witness(&self, blocks: &[[u8; BLOCK_BYTES]]) -> (PublicKey, Vec<[u8; BLOCK_BYTES]>, Vec<u8>) {
+        let key = self.cipher_key();
+        let keys = expand_key(key);
+        let mut w = Vec::with_capacity(witness_bytes_for(blocks.len()));
+        w.extend_from_slice(key);
+        for chunk in keys[KEY_BYTES..].chunks_exact(KEY_BYTES) {
+            w.extend_from_slice(&chunk[..4]);
         }
+        let mut encrypt = |block| {
+            let (states, ct) = encrypt_with_middle_states(&keys, block);
+            w.extend_from_slice(states.as_flattened());
+            ct
+        };
+        let x = self.0.first_chunk().unwrap();
+        let mut pk = [0; PUBLIC_KEY_BYTES];
+        pk[..BLOCK_BYTES].copy_from_slice(x);
+        pk[BLOCK_BYTES..].copy_from_slice(&encrypt(x));
+        let outputs = blocks.iter().map(encrypt).collect();
+        (PublicKey(pk), outputs, w)
     }
-    w
 }
