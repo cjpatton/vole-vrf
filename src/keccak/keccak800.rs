@@ -1,0 +1,378 @@
+// Copyright 2026 The vole-mole Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Keccak-p[800, 12], the permutation of [MiniSHAKE], and its QuickSilver arithmetization with
+//! committed intermediate states.
+//!
+//! [MiniSHAKE]: https://eprint.iacr.org/2026/2363
+// Adapted from vole-mole-rs b763500: use local tags and expose intermediate
+// states during evaluation. See LICENSE in this directory.
+
+use crate::Dst;
+use crate::voleith::qs::Qs;
+const DST_BYTES: usize = size_of::<Dst>();
+
+pub const STATE_BYTES: usize = 100;
+pub const STATE_BITS: usize = 800;
+pub const ROUNDS: usize = 12;
+pub type State = [u8; STATE_BYTES];
+
+/// The minimum length of the suffix of each initial state that is constant: zero padding followed by
+/// the domain separation tag. Variable fields are packed from the start of the state.
+///
+/// An attacker who wants to open an output to a second input can choose the rest of the output
+/// state and apply the inverse permutation; the result is an opening only if this suffix matches,
+/// which takes about 2^(8 * MIN_RESERVED_BYTES) attempts.
+const MIN_RESERVED_BYTES: usize = 16;
+const DST_OFF: usize = STATE_BYTES - DST_BYTES;
+
+/// An initial state with domain separation tag `dst` and all variable fields zero. Fails to compile
+/// if variable fields ending at `FIELDS_END` leave fewer than [`MIN_RESERVED_BYTES`] constant.
+pub const fn init_state<const FIELDS_END: usize>(dst: &Dst) -> State {
+    init_state_with_fixed::<FIELDS_END, 0>(dst)
+}
+
+/// Like [`init_state`], but allows `FIXED_BYTES` of the variable-field prefix to count towards the
+/// reserved bytes because their values are fixed and public. For example, a public context in a
+/// signed tag is known to an attacker inverting the permutation, just like the zero padding and DST.
+pub const fn init_state_with_fixed<const FIELDS_END: usize, const FIXED_BYTES: usize>(dst: &Dst) -> State {
+    const {
+        assert!(FIXED_BYTES <= FIELDS_END);
+        assert!(FIELDS_END - FIXED_BYTES + MIN_RESERVED_BYTES <= STATE_BYTES);
+    }
+    let mut s = [0u8; STATE_BYTES];
+    let mut i = 0;
+    while i < DST_BYTES {
+        s[DST_OFF + i] = dst[i];
+        i += 1;
+    }
+    s
+}
+
+mod fast;
+mod small;
+
+pub struct Fast;
+pub struct Small;
+
+/// D is the output degree, which can be lower than the maximum constraint degree.
+pub trait Params<const D: usize> {
+    const QS_DEGREE: usize;
+    const COMMITTED_STATES: &'static [usize];
+    const COMMITTED_STATES_BYTES: usize = Self::COMMITTED_STATES.len() * STATE_BYTES;
+
+    /// Evaluate the first `n_out` bits using the states committed at witness byte `wit_off`.
+    fn qs_keccak<Q: Qs>(q: &mut Q, state: &[Q::Bit<1>], wit_off: usize, n_out: usize) -> Vec<Q::Bit<D>>;
+}
+
+const W: usize = 32;
+
+const fn rc_bit(t: usize) -> u32 {
+    if t.is_multiple_of(255) {
+        return 1;
+    }
+    let mut r: u32 = 1;
+    let mut i = 1;
+    while i <= t % 255 {
+        r <<= 1;
+        let r8 = (r >> 8) & 1;
+        r ^= r8 | (r8 << 4) | (r8 << 5) | (r8 << 6);
+        r &= 0xff;
+        i += 1;
+    }
+    r & 1
+}
+
+pub const RC: [u32; 12] = {
+    let mut out = [0u32; 12];
+    let mut i = 0;
+    while i < 12 {
+        let ir = 10 + i;
+        let mut rc = 0;
+        let mut j = 0;
+        while j <= 5 {
+            rc |= rc_bit(j + 7 * ir) << ((1u32 << j) - 1);
+            j += 1;
+        }
+        out[i] = rc;
+        i += 1;
+    }
+    out
+};
+
+/// Rho offsets indexed [x][y], mod 32.
+const RHO: [[u32; 5]; 5] = {
+    let mut out = [[0u32; 5]; 5];
+    let (mut x, mut y) = (1usize, 0usize);
+    let mut t = 0;
+    while t < 24 {
+        out[x][y] = (((t + 1) * (t + 2) / 2) % W) as u32;
+        let nx = y;
+        let ny = (2 * x + 3 * y) % 5;
+        x = nx;
+        y = ny;
+        t += 1;
+    }
+    out
+};
+
+/// (1 + X^2 + X^3)^-1 = 1 + X + X^4 in GF(2)[X]/(X^5 + 1).
+const THETA_INV_Q: u8 = 0b10011;
+
+const _: () = assert!(RC[0] == 0x80008009 && RC[11] == 0x00008080);
+
+#[inline(always)]
+const fn idx(x: usize, y: usize, z: usize) -> usize {
+    W * (5 * y + x) + z
+}
+
+#[inline(always)]
+fn round800(a: &mut [u32; 25], rc: u32) {
+    let mut c = [0u32; 5];
+    for x in 0..5 {
+        c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
+    }
+    for x in 0..5 {
+        let d = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
+        for y in 0..5 {
+            a[x + 5 * y] ^= d;
+        }
+    }
+    let mut b = [0u32; 25];
+    for x in 0..5 {
+        for y in 0..5 {
+            let (sx, sy) = ((x + 3 * y) % 5, x);
+            b[x + 5 * y] = a[sx + 5 * sy].rotate_left(RHO[sx][sy]);
+        }
+    }
+    for y in 0..5 {
+        for x in 0..5 {
+            a[x + 5 * y] = b[x + 5 * y] ^ (!b[(x + 1) % 5 + 5 * y] & b[(x + 2) % 5 + 5 * y]);
+        }
+    }
+    a[0] ^= rc;
+}
+
+pub fn keccak_p800_rounds(state: &mut State, first: usize, n: usize) {
+    assert!(first <= ROUNDS && n <= ROUNDS - first);
+    let mut lanes: [u32; 25] =
+        core::array::from_fn(|i| u32::from_le_bytes(state[4 * i..4 * i + 4].try_into().unwrap()));
+    for &rc in &RC[first..first + n] {
+        round800(&mut lanes, rc);
+    }
+    for i in 0..25 {
+        state[4 * i..4 * i + 4].copy_from_slice(&lanes[i].to_le_bytes());
+    }
+}
+
+/// Keccak-p[800, 12], the permutation of MiniSHAKE (<https://eprint.iacr.org/2026/2363>).
+pub fn keccak_p800(mut state: State, splits: &[usize], committed: &mut [u8]) -> State {
+    assert_eq!(committed.len(), splits.len() * STATE_BYTES);
+    let mut start = 0;
+    for (&end, chunk) in splits.iter().zip(committed.chunks_exact_mut(STATE_BYTES)) {
+        keccak_p800_rounds(&mut state, start, end - start);
+        chunk.copy_from_slice(&state);
+        start = end;
+    }
+    keccak_p800_rounds(&mut state, start, ROUNDS - start);
+    state
+}
+
+// Circuit.
+
+fn theta_rho_pi<T: Copy>(a: &[T], add: impl Fn(&T, &T) -> T) -> Vec<T> {
+    let mut c = Vec::with_capacity(5 * W);
+    for x in 0..5 {
+        for z in 0..W {
+            let mut s = add(&a[idx(x, 0, z)], &a[idx(x, 1, z)]);
+            for y in 2..5 {
+                s = add(&s, &a[idx(x, y, z)]);
+            }
+            c.push(s);
+        }
+    }
+    let mut d = Vec::with_capacity(5 * W);
+    for x in 0..5 {
+        for z in 0..W {
+            d.push(add(&c[W * ((x + 4) % 5) + z], &c[W * ((x + 1) % 5) + (z + W - 1) % W]));
+        }
+    }
+    (0..STATE_BITS)
+        .map(|i| {
+            let (lane, z) = (i / W, i % W);
+            let (x, y) = (lane % 5, lane / 5);
+            let (sx, sy) = ((x + 3 * y) % 5, x);
+            let sz = (z + W - RHO[sx][sy] as usize) % W;
+            add(&a[idx(sx, sy, sz)], &d[W * sx + sz])
+        })
+        .collect()
+}
+
+fn theta_rho_pi_inverse<T: Copy>(b: &[T], add: impl Fn(&T, &T) -> T) -> Vec<T> {
+    let mut a: Vec<T> = (0..STATE_BITS)
+        .map(|i| {
+            let (lane, sz) = (i / W, i % W);
+            let (sx, sy) = (lane % 5, lane / 5);
+            let (x, y) = (sy, (2 * (sx + 5 - sy)) % 5);
+            let z = (sz + RHO[sx][sy] as usize) % W;
+            b[idx(x, y, z)]
+        })
+        .collect();
+    let mut c = Vec::with_capacity(5 * W);
+    for x in 0..5 {
+        for z in 0..W {
+            let mut s = add(&a[idx(x, 0, z)], &a[idx(x, 1, z)]);
+            for y in 2..5 {
+                s = add(&s, &a[idx(x, y, z)]);
+            }
+            c.push(s);
+        }
+    }
+    let mut p = c.clone();
+    let mut s = 1;
+    while s < W {
+        let mut next = Vec::with_capacity(5 * W);
+        for x in 0..5 {
+            for z in 0..W {
+                let t = add(&p[W * x + z], &p[W * ((x + 5 - s % 5) % 5) + z]);
+                next.push(add(&t, &p[W * ((x + s) % 5) + (z + W - s) % W]));
+            }
+        }
+        p = next;
+        s *= 2;
+    }
+    let mut d = Vec::with_capacity(5 * W);
+    for x in 0..5 {
+        for z in 0..W {
+            let mut acc = c[W * x + z];
+            for i in 0..5 {
+                if (THETA_INV_Q >> i) & 1 == 1 {
+                    acc = add(&acc, &p[W * ((x + i) % 5) + z]);
+                }
+            }
+            d.push(acc);
+        }
+    }
+    for (i, ai) in a.iter_mut().enumerate() {
+        let (lane, z) = (i / W, i % W);
+        *ai = add(ai, &d[W * (lane % 5) + z]);
+    }
+    a
+}
+
+/// One round: degree D in, E = 2D out. Only the first `n_out` bits are computed.
+fn round<Q: Qs, const D: usize, const E: usize>(q: &Q, inp: &[Q::Bit<D>], r: usize, n_out: usize) -> Vec<Q::Bit<E>> {
+    let b = theta_rho_pi(inp, |x, y| q.bit_add::<D>(x, y));
+    let mut out: Vec<Q::Bit<E>> = (0..n_out)
+        .map(|i| {
+            let (lane, z) = (i / W, i % W);
+            let (x, y) = (lane % 5, lane / 5);
+            let nb = q.bit_add_one::<D>(&b[idx((x + 1) % 5, y, z)]);
+            let prod = q.bit_mul::<D, D, E>(&nb, &b[idx((x + 2) % 5, y, z)]);
+            q.bit_add::<E>(&q.bit_lift::<D, E>(&b[i]), &prod)
+        })
+        .collect();
+    let rc = RC[r];
+    for (z, bit) in out.iter_mut().take(W).enumerate() {
+        if (rc >> z) & 1 == 1 {
+            *bit = q.bit_add_one::<E>(bit);
+        }
+    }
+    out
+}
+
+/// Inverse of iota and chi: degree D in, T = 3D out (with E = 2D).
+fn iota_chi_inverse<Q: Qs, const D: usize, const E: usize, const T: usize>(
+    q: &Q,
+    inp: &[Q::Bit<D>],
+    r: usize,
+) -> Vec<Q::Bit<T>> {
+    let mut a = inp.to_vec();
+    let rc = RC[r];
+    for (z, bit) in a.iter_mut().take(W).enumerate() {
+        if (rc >> z) & 1 == 1 {
+            *bit = q.bit_add_one::<D>(bit);
+        }
+    }
+    let mut out = Vec::with_capacity(STATE_BITS);
+    for y in 0..5 {
+        for x in 0..5 {
+            for z in 0..W {
+                let g = |k: usize| &a[idx((x + k) % 5, y, z)];
+                // a ^ (~b & (c ^ (~d & e)))
+                let de = q.bit_mul::<D, D, E>(&q.bit_add_one::<D>(g(3)), g(4));
+                let cde = q.bit_add::<E>(&q.bit_lift::<D, E>(g(2)), &de);
+                let bcde = q.bit_mul::<D, E, T>(&q.bit_add_one::<D>(g(1)), &cde);
+                out.push(q.bit_add::<T>(&q.bit_lift::<D, T>(g(0)), &bcde));
+            }
+        }
+    }
+    out
+}
+
+/// Map from input byte to witness byte index, or -1 if public.
+pub type InputMap = [i32; STATE_BYTES];
+
+/// Map `(state offset, witness offset, length)` ranges into an input map.
+pub const fn input_map(ranges: &[(usize, usize, usize)]) -> InputMap {
+    let mut map = [-1i32; STATE_BYTES];
+    let mut k = 0;
+    while k < ranges.len() {
+        let (s, w, n) = ranges[k];
+        let mut i = 0;
+        while i < n {
+            assert!(map[s + i] == -1);
+            map[s + i] = (w + i) as i32;
+            i += 1;
+        }
+        k += 1;
+    }
+    map
+}
+
+pub fn qs_input<Q: Qs>(q: &Q, public: &State, map: &InputMap) -> Vec<Q::Bit<1>> {
+    (0..STATE_BITS)
+        .map(|i| match map[i / 8] {
+            w if w >= 0 => q.witness_bit(8 * w as usize + i % 8),
+            _ => q.bit_const::<1>((public[i / 8] >> (i % 8)) & 1 == 1),
+        })
+        .collect()
+}
+
+fn load_state<Q: Qs>(q: &Q, bit_off: usize) -> Vec<Q::Bit<1>> {
+    (0..STATE_BITS).map(|i| q.witness_bit(bit_off + i)).collect()
+}
+
+fn meet<Q: Qs, const F: usize, const B: usize>(q: &mut Q, fwd: &[Q::Bit<F>], bwd: &[Q::Bit<B>]) {
+    let lin = theta_rho_pi(fwd, |x, y| q.bit_add::<F>(x, y));
+    for (l, b) in lin.iter().zip(bwd) {
+        let s = q.bit_add::<B>(&q.bit_lift::<F, B>(l), b);
+        let v = q.bit_to_val::<B>(&s);
+        q.add_constraint::<B>(&v);
+    }
+}
+
+/// Two backward rounds ending before `end`, without the first round's linear layer.
+fn backward2<Q: Qs>(q: &Q, next: &[Q::Bit<1>], end: usize) -> Vec<Q::Bit<9>> {
+    let b1 = iota_chi_inverse::<Q, 1, 2, 3>(q, next, end - 1);
+    let b1 = theta_rho_pi_inverse(&b1, |x, y| q.bit_add::<3>(x, y));
+    iota_chi_inverse::<Q, 3, 6, 9>(q, &b1, end - 2)
+}
+
+/// Three backward rounds ending before `end`, without the earliest round's linear layer.
+fn backward3<Q: Qs>(q: &Q, next: &[Q::Bit<1>], end: usize) -> Vec<Q::Bit<27>> {
+    let b2 = backward2(q, next, end);
+    let b2 = theta_rho_pi_inverse(&b2, |x, y| q.bit_add::<9>(x, y));
+    iota_chi_inverse::<Q, 9, 18, 27>(q, &b2, end - 3)
+}

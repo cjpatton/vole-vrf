@@ -10,6 +10,7 @@
 //! [FAEST]: https://faest.info
 
 mod aes;
+pub mod keccak;
 #[cfg(test)]
 mod tests;
 

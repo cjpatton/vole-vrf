@@ -16,6 +16,28 @@ schedule over multiple inputs. Each input adds 1088 bytes to the proof
 > This software is experimental and a work in progress. Neither the code nor
 > the construction itself has undergone security analysis.
 
+## Keccak comparison
+
+`vole_vrf::keccak` uses a uniform 16-byte secret key, 32-byte inputs and
+32-byte outputs. Let `P` denote Keccak-p[800,12]. Each call returns the
+first 32 bytes of `P(K || input || zeroes(48) || tag)`. The public key uses
+an all-zero input and a separate tag. One proof binds the public key, ordered
+input/output pairs and AAD. The default `Small` circuit commits the 100-byte
+state after round 7 for each call. `SecretKey::evaluate_fast` and
+`PublicKey::verify_fast` use `Fast`, which commits the states after rounds
+5 and 9 to lower the maximum constraint degree from 32 to 9. Both circuits
+use the same keys and produce identical VRF outputs, with distinct proof formats.
+
+| Variant | Output bytes | Proof bytes for n inputs |
+| --- | ---: | ---: |
+| AES | 16 | 5,170 + 1,088 n |
+| Keccak Small | 32 | 6,477 + 1,700 n |
+| Keccak Fast | 32 | 6,912 + 3,400 n |
+
+Run `cargo run --release --example batch` for proof sizes and
+`cargo bench --bench vrf` for evaluation (including proving) and verification
+on identical 32-byte inputs.
+
 ## Examples
 
 Basic usage:
@@ -52,4 +74,7 @@ faest::verify(&faest::ParameterSet::<L128>::FAST, &pk, msg, &signature)
 
 ## License
 
-BSD-3-Clause. See [LICENSE](LICENSE).
+BSD-3-Clause. See [LICENSE](LICENSE). The Keccak circuit in
+`src/keccak/keccak800.rs` and `src/keccak/keccak800/` is adapted from
+[vole-mole](https://github.com/Moderation-of-unLinkable-Endorsements/vole-mole-rs/tree/b76350079942b66b4bbba976305fe51236b50e5b/src/circuit)
+under [Apache-2.0](src/keccak/LICENSE).
